@@ -1,0 +1,179 @@
+//! Structured error types and overflow-safe wire helpers for `net-pkt`.
+@file:NoGC
+
+/// Categorized error kinds for L2-L4 packet parsing, validation, and encoding.
+pub enum PktErrorKind {
+	BufferTooSmall
+	TruncatedHeader
+	InvalidVersion
+	InvalidHeaderLength
+	InvalidTotalLength
+	InvalidChecksum
+	UnsupportedEtherType
+	UnsupportedProtocol
+	TooManyVlanTags
+	TooManyExtHeaders
+	MalformedOption
+	InvalidArp
+	PayloadTooLarge
+}
+
+def PktErrorKind: Eq, ToString {
+	pub fun Eq(self, other: PktErrorKind) -> Bool {
+		match self {
+			.BufferTooSmall => match other {
+				.BufferTooSmall => true
+				_ => false
+			}
+			.TruncatedHeader => match other {
+				.TruncatedHeader => true
+				_ => false
+			}
+			.InvalidVersion => match other {
+				.InvalidVersion => true
+				_ => false
+			}
+			.InvalidHeaderLength => match other {
+				.InvalidHeaderLength => true
+				_ => false
+			}
+			.InvalidTotalLength => match other {
+				.InvalidTotalLength => true
+				_ => false
+			}
+			.InvalidChecksum => match other {
+				.InvalidChecksum => true
+				_ => false
+			}
+			.UnsupportedEtherType => match other {
+				.UnsupportedEtherType => true
+				_ => false
+			}
+			.UnsupportedProtocol => match other {
+				.UnsupportedProtocol => true
+				_ => false
+			}
+			.TooManyVlanTags => match other {
+				.TooManyVlanTags => true
+				_ => false
+			}
+			.TooManyExtHeaders => match other {
+				.TooManyExtHeaders => true
+				_ => false
+			}
+			.MalformedOption => match other {
+				.MalformedOption => true
+				_ => false
+			}
+			.InvalidArp => match other {
+				.InvalidArp => true
+				_ => false
+			}
+			.PayloadTooLarge => match other {
+				.PayloadTooLarge => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.BufferTooSmall => "buffer_too_small"
+			.TruncatedHeader => "truncated_header"
+			.InvalidVersion => "invalid_version"
+			.InvalidHeaderLength => "invalid_header_length"
+			.InvalidTotalLength => "invalid_total_length"
+			.InvalidChecksum => "invalid_checksum"
+			.UnsupportedEtherType => "unsupported_ether_type"
+			.UnsupportedProtocol => "unsupported_protocol"
+			.TooManyVlanTags => "too_many_vlan_tags"
+			.TooManyExtHeaders => "too_many_ext_headers"
+			.MalformedOption => "malformed_option"
+			.InvalidArp => "invalid_arp"
+			.PayloadTooLarge => "payload_too_large"
+		}
+	}
+}
+
+/// Structured error returned by `net-pkt` operations.
+pub struct PktError {
+	pub kind: PktErrorKind
+	pub message: String
+}
+
+def PktError: ToString {
+	pub fun ToString(self) -> String {
+		self.message
+	}
+}
+
+/// Constructs a `PktError` with the specified kind and diagnostic message.
+pub fun NewPktError(kind: PktErrorKind, message: String) -> PktError {
+	PktError{ kind: kind; message: message }
+}
+
+/// Overflow-safe check that `[off .. off + need)` lies within `[0 .. totalLen)`.
+@Inline
+pub fun HasBytes(totalLen: I64, off: I64, need: I64) -> Bool {
+	if off < 0 || need < 0 || totalLen < off {
+		return false
+	}
+	totalLen - off >= need
+}
+
+/// Reads an unsigned 16-bit big-endian integer from `buf` at `off`.
+/// Caller must ensure `HasBytes(buf.Len(), off, 2)`.
+@Inline
+fun GetU16Be(buf: Slice[U8], off: I64) -> U16 {
+	((buf[off] as U16) << 8u16) | (buf[off + 1] as U16)
+}
+
+/// Reads an unsigned 32-bit big-endian integer from `buf` at `off`.
+/// Caller must ensure `HasBytes(buf.Len(), off, 4)`.
+@Inline
+fun GetU32Be(buf: Slice[U8], off: I64) -> U32 {
+	((buf[off] as U32) << 24u32) | ((buf[off + 1] as U32) << 16u32) |
+		((buf[off + 2] as U32) << 8u32) | (buf[off + 3] as U32)
+}
+
+/// Writes an unsigned 16-bit big-endian integer into `dst` at `off`.
+/// Caller must ensure `HasBytes(dst.Len(), off, 2)`.
+@Inline
+fun PutU16Be(dst: Slice[U8], off: I64, v: U16) {
+	dst[off] = ((v >> 8u16) & 0xFFu16) as U8
+	dst[off + 1] = (v & 0xFFu16) as U8
+}
+
+/// Writes an unsigned 32-bit big-endian integer into `dst` at `off`.
+/// Caller must ensure `HasBytes(dst.Len(), off, 4)`.
+@Inline
+fun PutU32Be(dst: Slice[U8], off: I64, v: U32) {
+	dst[off] = ((v >> 24u32) & 0xFFu32) as U8
+	dst[off + 1] = ((v >> 16u32) & 0xFFu32) as U8
+	dst[off + 2] = ((v >> 8u32) & 0xFFu32) as U8
+	dst[off + 3] = (v & 0xFFu32) as U8
+}
+
+/// Copies `src` into `dst` starting at `off` after an overflow-safe bounds check.
+@Inline
+fun CopyInto(dst: Slice[U8], off: I64, src: Slice[U8]) -> Unit ! PktError {
+	let n = src.Len()
+	if !HasBytes(dst.Len(), off, n) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small"))
+	}
+	var i: I64 = 0
+	for i < n {
+		dst[off + i] = src[i]
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Returns a bounded sub-slice `buf[off .. off + len]` with overflow-safe validation.
+@Inline
+pub fun BoundedSubSlice(buf: Slice[U8], off: I64, length: I64) -> Slice[U8] ! PktError {
+	if !HasBytes(buf.Len(), off, length) {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: slice bounds out of range"))
+	}
+	.Ok(buf[off..off + length])
+}

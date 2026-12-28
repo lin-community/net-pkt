@@ -1,0 +1,489 @@
+//! IPv4 (RFC 791) and IPv6 (RFC 8200) zero-allocation header parsers, writers,
+//! and bounded IPv6 extension-header walker.
+@file:NoGC
+
+import core.simd
+
+/// Minimum IPv4 header length in bytes (`IHL = 5`).
+pub const IPV4_MIN_HEADER_LEN: I64 = 20
+
+/// Maximum IPv4 header length in bytes (`IHL = 15`).
+pub const IPV4_MAX_HEADER_LEN: I64 = 60
+
+/// Fixed IPv6 header length in bytes.
+pub const IPV6_HEADER_LEN: I64 = 40
+
+/// Hard cap on IPv6 extension headers walked per packet to prevent cyclic/deep-chain DoS.
+pub const MAX_IPV6_EXT_HEADERS: I64 = 16
+
+/// IPv4 Dont-Fragment (DF) flag bit within the 3-bit IPv4 flags field.
+pub const IPV4_FLAG_DF: U8 = 0x02u8
+
+/// IPv4 More-Fragments (MF) flag bit within the 3-bit IPv4 flags field.
+pub const IPV4_FLAG_MF: U8 = 0x01u8
+
+/// IPv6 Hop-by-Hop Options extension header (0).
+pub const IP_PROTO_HOPOPT: U8 = 0u8
+
+/// IP protocol number for ICMPv4 (1).
+pub const IP_PROTO_ICMP: U8 = 1u8
+
+/// IP protocol number for TCP (6).
+pub const IP_PROTO_TCP: U8 = 6u8
+
+/// IP protocol number for UDP (17).
+pub const IP_PROTO_UDP: U8 = 17u8
+
+/// IPv6 Routing extension header (43).
+pub const IP_PROTO_ROUTING: U8 = 43u8
+
+/// IPv6 Fragment extension header (44).
+pub const IP_PROTO_FRAGMENT: U8 = 44u8
+
+/// IPsec Encapsulating Security Payload (50).
+pub const IP_PROTO_ESP: U8 = 50u8
+
+/// IPsec Authentication Header extension header (51).
+pub const IP_PROTO_AH: U8 = 51u8
+
+/// IP protocol number for ICMPv6 (58).
+pub const IP_PROTO_ICMPV6: U8 = 58u8
+
+/// IPv6 No Next Header sentinel (59).
+pub const IP_PROTO_NONE: U8 = 59u8
+
+/// IPv6 Destination Options extension header (60).
+pub const IP_PROTO_DSTOPTS: U8 = 60u8
+
+/// IPv6 Mobility extension header (135).
+pub const IP_PROTO_MOBILITY: U8 = 135u8
+
+/// Parsed IPv4 header (20..60 bytes).
+pub struct Ipv4Header {
+	pub version: U8
+	pub ihl: U8
+	pub dscp: U8
+	pub ecn: U8
+	pub totalLen: U16
+	pub identification: U16
+	pub flags: U8
+	pub fragOffset: U16
+	pub ttl: U8
+	pub protocol: U8
+	pub checksum: U16
+	pub srcIp: Array[U8, 4]
+	pub dstIp: Array[U8, 4]
+	pub headerLen: I64
+	pub optionsOffset: I64
+	pub optionsLen: I64
+	pub payloadOffset: I64
+	pub payloadLen: I64
+}
+
+def Ipv4Header {
+	/// Returns a zero-initialized `Ipv4Header`.
+	@Inline
+	pub fun Zero() -> Ipv4Header {
+		Ipv4Header{
+			version: 0u8
+			ihl: 0u8
+			dscp: 0u8
+			ecn: 0u8
+			totalLen: 0u16
+			identification: 0u16
+			flags: 0u8
+			fragOffset: 0u16
+			ttl: 0u8
+			protocol: 0u8
+			checksum: 0u16
+			srcIp: Array.Zero()
+			dstIp: Array.Zero()
+			headerLen: 0
+			optionsOffset: 0
+			optionsLen: 0
+			payloadOffset: 0
+			payloadLen: 0
+		}
+	}
+
+	/// Returns `true` if the Dont-Fragment (DF) bit is set.
+	@Inline
+	pub fun DontFragment(self) -> Bool {
+		(self.flags & IPV4_FLAG_DF) != 0u8
+	}
+
+	/// Returns `true` if the More-Fragments (MF) bit is set.
+	@Inline
+	pub fun MoreFragments(self) -> Bool {
+		(self.flags & IPV4_FLAG_MF) != 0u8
+	}
+
+	/// Returns `true` if the packet is an IPv4 fragment (`MF == 1` or `fragOffset > 0`).
+	@Inline
+	pub fun IsFragmented(self) -> Bool {
+		self.MoreFragments() || self.fragOffset != 0u16
+	}
+}
+
+/// Parses and strictly validates an IPv4 header from `buf`.
+/// Validates `version == 4`, `ihl >= 5`, `hdrLen <= totalLen`, and `totalLen <= buf.Len()`.
+pub fun ParseIpv4Header(buf: Slice[U8]) -> Ipv4Header ! PktError {
+	let n = buf.Len()
+	if !HasBytes(n, 0, IPV4_MIN_HEADER_LEN) {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated IPv4 header (< 20 bytes)"))
+	}
+	let verIhl = buf[0]
+	let version = verIhl >> 4u8
+	if version != 4u8 {
+		return .Err(NewPktError(.InvalidVersion, "net-pkt: IPv4 version field != 4"))
+	}
+	let ihl = verIhl & 0x0Fu8
+	if ihl < 5u8 {
+		return .Err(NewPktError(.InvalidHeaderLength, "net-pkt: IPv4 IHL < 5"))
+	}
+	let hdrLen = ihl as I64 * 4
+	if !HasBytes(n, 0, hdrLen) {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: IPv4 buffer shorter than IHL*4"))
+	}
+	let totalLen = GetU16Be(buf, 2)
+	let totalLenI64 = totalLen as I64
+	if totalLenI64 < hdrLen {
+		return .Err(NewPktError(.InvalidTotalLength, "net-pkt: IPv4 totalLen < IHL*4"))
+	}
+	if totalLenI64 > n {
+		return .Err(NewPktError(.InvalidTotalLength, "net-pkt: IPv4 totalLen exceeds buffer length"))
+	}
+
+	let dscpEcn = buf[1]
+	let dscp = dscpEcn >> 2u8
+	let ecn = dscpEcn & 0x03u8
+	let identification = GetU16Be(buf, 4)
+	let flagsFrag = GetU16Be(buf, 6)
+	let flags = ((flagsFrag >> 13u16) & 0x07u16) as U8
+	let fragOffset = flagsFrag & 0x1FFFu16
+	let ttl = buf[8]
+	let protocol = buf[9]
+	let checksum = GetU16Be(buf, 10)
+
+	var srcIp: Array[U8, 4] = Array.Zero()
+	var dstIp: Array[U8, 4] = Array.Zero()
+	srcIp[0] = buf[12]
+	srcIp[1] = buf[13]
+	srcIp[2] = buf[14]
+	srcIp[3] = buf[15]
+	dstIp[0] = buf[16]
+	dstIp[1] = buf[17]
+	dstIp[2] = buf[18]
+	dstIp[3] = buf[19]
+
+	.Ok(Ipv4Header{
+		version: version
+		ihl: ihl
+		dscp: dscp
+		ecn: ecn
+		totalLen: totalLen
+		identification: identification
+		flags: flags
+		fragOffset: fragOffset
+		ttl: ttl
+		protocol: protocol
+		checksum: checksum
+		srcIp: srcIp
+		dstIp: dstIp
+		headerLen: hdrLen
+		optionsOffset: IPV4_MIN_HEADER_LEN
+		optionsLen: hdrLen - IPV4_MIN_HEADER_LEN
+		payloadOffset: hdrLen
+		payloadLen: totalLenI64 - hdrLen
+	})
+}
+
+/// Returns the IPv4 options sub-slice (0..40 bytes) with overflow-safe bounds verification.
+pub fun Ipv4OptionsSlice(buf: Slice[U8], hdr: Ipv4Header) -> Slice[U8] ! PktError {
+	BoundedSubSlice(buf, hdr.optionsOffset, hdr.optionsLen)
+}
+
+/// Returns the IPv4 payload sub-slice bounded by `hdr.totalLen`.
+pub fun Ipv4PayloadSlice(buf: Slice[U8], hdr: Ipv4Header) -> Slice[U8] ! PktError {
+	BoundedSubSlice(buf, hdr.payloadOffset, hdr.payloadLen)
+}
+
+/// Writes an IPv4 header and optional 4-byte-aligned options into `dst`.
+/// If `computeChecksum` is `true`, computes and populates the RFC 1071 header checksum.
+/// Returns the written header length (`20..60`).
+pub fun WriteIpv4Header(hdr: Ipv4Header, options: Slice[U8], dst: Slice[U8], computeChecksum: Bool) -> I64 ! PktError {
+	let optLen = options.Len()
+	if optLen > 40 || (optLen & 3) != 0 {
+		return .Err(NewPktError(.InvalidHeaderLength, "net-pkt: IPv4 options must be 0..40 bytes and 4-byte aligned"))
+	}
+	let hdrLen = IPV4_MIN_HEADER_LEN + optLen
+	if hdr.totalLen as I64 < hdrLen {
+		return .Err(NewPktError(.InvalidTotalLength, "net-pkt: IPv4 totalLen < header length"))
+	}
+	if !HasBytes(dst.Len(), 0, hdrLen) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for IPv4 header"))
+	}
+	if hdr.dscp > 63u8 || hdr.ecn > 3u8 || hdr.flags > 7u8 || hdr.fragOffset > 0x1FFFu16 {
+		return .Err(NewPktError(.MalformedOption, "net-pkt: IPv4 DSCP/ECN/flags/fragOffset out of range"))
+	}
+
+	let ihl = (hdrLen / 4) as U8
+	let b0 = (4u8 << 4u8) | (ihl & 0x0Fu8)
+	let b1 = (hdr.dscp << 2u8) | (hdr.ecn & 0x03u8)
+	let flagsFrag = (((hdr.flags & 0x07u8) as U16) << 13u16) | (hdr.fragOffset & 0x1FFFu16)
+	dst[0] = b0
+	dst[1] = b1
+	PutU16Be(dst, 2, hdr.totalLen)
+	PutU16Be(dst, 4, hdr.identification)
+	PutU16Be(dst, 6, flagsFrag)
+	dst[8] = hdr.ttl
+	dst[9] = hdr.protocol
+
+	let s0 = hdr.srcIp[0]
+	let s1 = hdr.srcIp[1]
+	let s2 = hdr.srcIp[2]
+	let s3 = hdr.srcIp[3]
+	let d0 = hdr.dstIp[0]
+	let d1 = hdr.dstIp[1]
+	let d2 = hdr.dstIp[2]
+	let d3 = hdr.dstIp[3]
+	dst[12] = s0
+	dst[13] = s1
+	dst[14] = s2
+	dst[15] = s3
+	dst[16] = d0
+	dst[17] = d1
+	dst[18] = d2
+	dst[19] = d3
+
+	if optLen > 0 {
+		try CopyInto(dst, IPV4_MIN_HEADER_LEN, options)
+	}
+	if computeChecksum {
+		// Compute RFC 1071 header checksum directly from register values without re-reading `dst[0..20]`.
+		var sum = (((b0 as U64) << 8u64) | (b1 as U64)) + hdr.totalLen as U64 +
+			hdr.identification as U64 + flagsFrag as U64 +
+			(((hdr.ttl as U64) << 8u64) | (hdr.protocol as U64)) +
+			(((s0 as U64) << 8u64) | (s1 as U64)) + (((s2 as U64) << 8u64) | (s3 as U64)) +
+			(((d0 as U64) << 8u64) | (d1 as U64)) + (((d2 as U64) << 8u64) | (d3 as U64))
+		if optLen > 0 {
+			sum = InternetChecksumAdd(sum, options)
+		}
+		PutU16Be(dst, 10, FinishChecksum(sum))
+	} else {
+		PutU16Be(dst, 10, hdr.checksum)
+	}
+	.Ok(hdrLen)
+}
+
+/// Parsed 40-byte fixed IPv6 header (RFC 8200).
+pub struct Ipv6Header {
+	pub version: U8
+	pub trafficClass: U8
+	pub flowLabel: U32
+	pub payloadLen: U16
+	pub nextHeader: U8
+	pub hopLimit: U8
+	pub srcIp: Array[U8, 16]
+	pub dstIp: Array[U8, 16]
+}
+
+def Ipv6Header {
+	/// Returns a zero-initialized `Ipv6Header`.
+	@Inline
+	pub fun Zero() -> Ipv6Header {
+		Ipv6Header{
+			version: 0u8
+			trafficClass: 0u8
+			flowLabel: 0u32
+			payloadLen: 0u16
+			nextHeader: 0u8
+			hopLimit: 0u8
+			srcIp: Array.Zero()
+			dstIp: Array.Zero()
+		}
+	}
+}
+
+/// Result of walking IPv6 extension headers with a hard depth cap (`MAX_IPV6_EXT_HEADERS = 16`).
+pub struct Ipv6ExtWalkResult {
+	pub upperProtocol: U8
+	pub upperOffset: I64
+	pub upperLen: I64
+	pub extHeaderCount: U8
+	pub isFragment: Bool
+	pub fragOffset: U16
+	pub fragMore: Bool
+	pub fragId: U32
+}
+
+def Ipv6ExtWalkResult {
+	/// Returns a zero-initialized `Ipv6ExtWalkResult`.
+	@Inline
+	pub fun Zero() -> Ipv6ExtWalkResult {
+		Ipv6ExtWalkResult{
+			upperProtocol: 0u8
+			upperOffset: 0
+			upperLen: 0
+			extHeaderCount: 0u8
+			isFragment: false
+			fragOffset: 0u16
+			fragMore: false
+			fragId: 0u32
+		}
+	}
+}
+
+/// Parses and validates a 40-byte IPv6 fixed header from `buf`.
+/// Validates `version == 6` and `payloadLen <= buf.Len() - 40`.
+pub fun ParseIpv6Header(buf: Slice[U8]) -> Ipv6Header ! PktError {
+	let n = buf.Len()
+	if !HasBytes(n, 0, IPV6_HEADER_LEN) {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated IPv6 header (< 40 bytes)"))
+	}
+	let vtf = GetU32Be(buf, 0)
+	let version = ((vtf >> 28u32) & 0x0Fu32) as U8
+	if version != 6u8 {
+		return .Err(NewPktError(.InvalidVersion, "net-pkt: IPv6 version field != 6"))
+	}
+	let trafficClass = ((vtf >> 20u32) & 0xFFu32) as U8
+	let flowLabel = vtf & 0x000FFFFFu32
+	let payloadLen = GetU16Be(buf, 4)
+	if !HasBytes(n, IPV6_HEADER_LEN, payloadLen as I64) {
+		return .Err(NewPktError(.InvalidTotalLength, "net-pkt: IPv6 payloadLen exceeds buffer length"))
+	}
+	let nextHeader = buf[6]
+	let hopLimit = buf[7]
+
+	let srcIp = simd.U8x16.LoadSlice(buf, 8).lanes
+	let dstIp = simd.U8x16.LoadSlice(buf, 24).lanes
+
+	.Ok(Ipv6Header{
+		version: version
+		trafficClass: trafficClass
+		flowLabel: flowLabel
+		payloadLen: payloadLen
+		nextHeader: nextHeader
+		hopLimit: hopLimit
+		srcIp: srcIp
+		dstIp: dstIp
+	})
+}
+
+/// Returns `true` if `nh` is an IPv6 extension header handled by `WalkIpv6ExtHeaders`.
+@Inline
+pub fun IsIpv6ExtHeader(nh: U8) -> Bool {
+	nh == IP_PROTO_HOPOPT || nh == IP_PROTO_ROUTING || nh == IP_PROTO_FRAGMENT ||
+		nh == IP_PROTO_AH || nh == IP_PROTO_DSTOPTS || nh == IP_PROTO_MOBILITY
+}
+
+/// Walks IPv6 extension headers starting at byte 40 of `buf`, enforcing the hard bound
+/// `MAX_IPV6_EXT_HEADERS = 16` against cyclic or excessively deep extension-header chains.
+pub fun WalkIpv6ExtHeaders(buf: Slice[U8], hdr: Ipv6Header) -> Ipv6ExtWalkResult ! PktError {
+	let pLen = hdr.payloadLen as I64
+	if !HasBytes(buf.Len(), IPV6_HEADER_LEN, pLen) {
+		return .Err(NewPktError(.InvalidTotalLength, "net-pkt: IPv6 packet truncated before payloadLen"))
+	}
+	if !IsIpv6ExtHeader(hdr.nextHeader) {
+		return .Ok(Ipv6ExtWalkResult{
+			upperProtocol: hdr.nextHeader
+			upperOffset: IPV6_HEADER_LEN
+			upperLen: pLen
+			extHeaderCount: 0u8
+			isFragment: false
+			fragOffset: 0u16
+			fragMore: false
+			fragId: 0u32
+		})
+	}
+	let end = IPV6_HEADER_LEN + pLen
+	var off: I64 = IPV6_HEADER_LEN
+	var next = hdr.nextHeader
+	var count: I64 = 0
+	var isFrag = false
+	var fragOffset: U16 = 0u16
+	var fragMore = false
+	var fragId: U32 = 0u32
+
+	for IsIpv6ExtHeader(next) {
+		if count >= MAX_IPV6_EXT_HEADERS {
+			return .Err(NewPktError(.TooManyExtHeaders, "net-pkt: IPv6 extension header chain exceeds limit (16)"))
+		}
+		if next == IP_PROTO_FRAGMENT {
+			if !HasBytes(end, off, 8) {
+				return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated IPv6 Fragment extension header"))
+			}
+			let nh = buf[off]
+			let offFlags = GetU16Be(buf, off + 2)
+			fragOffset = offFlags >> 3u16
+			fragMore = (offFlags & 0x01u16) != 0u16
+			fragId = GetU32Be(buf, off + 4)
+			isFrag = true
+			off += 8
+			next = nh
+			count += 1
+			if fragOffset != 0u16 {
+				// Non-initial fragment: upper-layer header is not present in this fragment.
+				break
+			}
+		} else if next == IP_PROTO_AH {
+			if !HasBytes(end, off, 2) {
+				return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated IPv6 AH extension header"))
+			}
+			let nh = buf[off]
+			let extLen = (buf[off + 1] as I64 + 2) * 4
+			if !HasBytes(end, off, extLen) {
+				return .Err(NewPktError(.TruncatedHeader, "net-pkt: IPv6 AH extension header exceeds payloadLen"))
+			}
+			off += extLen
+			next = nh
+			count += 1
+		} else {
+			// HOPOPT (0), ROUTING (43), DSTOPTS (60), MOBILITY (135): len = (hdrExtLen + 1) * 8
+			if !HasBytes(end, off, 2) {
+				return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated IPv6 extension header"))
+			}
+			let nh = buf[off]
+			let extLen = (buf[off + 1] as I64 + 1) * 8
+			if !HasBytes(end, off, extLen) {
+				return .Err(NewPktError(.TruncatedHeader, "net-pkt: IPv6 extension header exceeds payloadLen"))
+			}
+			off += extLen
+			next = nh
+			count += 1
+		}
+	}
+
+	.Ok(Ipv6ExtWalkResult{
+		upperProtocol: next
+		upperOffset: off
+		upperLen: end - off
+		extHeaderCount: count as U8
+		isFragment: isFrag
+		fragOffset: fragOffset
+		fragMore: fragMore
+		fragId: fragId
+	})
+}
+
+/// Writes a 40-byte IPv6 fixed header into `dst` without allocating.
+pub fun WriteIpv6Header(hdr: Ipv6Header, dst: Slice[U8]) -> I64 ! PktError {
+	if !HasBytes(dst.Len(), 0, IPV6_HEADER_LEN) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for IPv6 header"))
+	}
+	if hdr.flowLabel > 0x000FFFFFu32 {
+		return .Err(NewPktError(.MalformedOption, "net-pkt: IPv6 flowLabel exceeds 20 bits"))
+	}
+	let vtf = (6u32 << 28u32) | ((hdr.trafficClass as U32) << 20u32) | (hdr.flowLabel & 0x000FFFFFu32)
+	PutU32Be(dst, 0, vtf)
+	PutU16Be(dst, 4, hdr.payloadLen)
+	dst[6] = hdr.nextHeader
+	dst[7] = hdr.hopLimit
+	var i: I64 = 0
+	for i < 16 {
+		dst[8 + i] = hdr.srcIp[i]
+		dst[24 + i] = hdr.dstIp[i]
+		i += 1
+	}
+	.Ok(IPV6_HEADER_LEN)
+}

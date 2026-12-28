@@ -1,0 +1,182 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun BenchFillBytes(n: I64, seed: U32) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var state = seed * 1664525u32 + 1013904223u32
+	var i: I64 = 0
+	for i < n {
+		state = state * 1664525u32 + 1013904223u32
+		out.Push(((state >> 16u32) & 0xFFu32) as U8)
+		i += 1
+	}
+	out
+}
+
+fun BenchZeroBytes(n: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0u8)
+		i += 1
+	}
+	out
+}
+
+@Bench
+fun BenchInternetChecksum64KB(b: ^testing.Bench) {
+	let data = BenchFillBytes(65536, 0x13572468u32)
+	let sl = data.AsSlice()
+	b.SetBytes(65536)
+	b.Iter { =>
+		let c = InternetChecksum(sl)
+		b.Keep(c)
+	}
+}
+
+@Bench
+fun BenchParseEthIpv4Tcp(b: ^testing.Bench) {
+	let frame = BenchZeroBytes(128)
+	let eth = EthernetHeader{
+		dstMac: MakeMac(0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8)
+		srcMac: MakeMac(0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xAAu8, 0xBBu8)
+		vlanCount: 0u8
+		outerVlan: VlanTag.Zero()
+		innerVlan: VlanTag.Zero()
+		etherType: ETHER_TYPE_IPV4
+		headerLen: 14
+	}
+	let ethLen = match WriteEthernetHeader(eth, frame.AsSlice()) {
+		.Ok(n) => n
+		.Err(_) => panic "eth build failed"
+	}
+	let srcIp = MakeIpv4(10u8, 1u8, 2u8, 3u8)
+	let dstIp = MakeIpv4(10u8, 4u8, 5u8, 6u8)
+	let emptyOpts = BenchZeroBytes(0)
+	let payload = BenchFillBytes(64, 0x1111u32)
+	var ipHdr = Ipv4Header.Zero()
+	ipHdr.totalLen = (20 + 20 + 64) as U16
+	ipHdr.ttl = 64u8
+	ipHdr.protocol = IP_PROTO_TCP
+	ipHdr.srcIp = srcIp
+	ipHdr.dstIp = dstIp
+	let ipLen = match WriteIpv4Header(ipHdr, emptyOpts.AsSlice(), frame.AsSlice()[ethLen..128], true) {
+		.Ok(n) => n
+		.Err(_) => panic "ipv4 build failed"
+	}
+	var tcpHdr = TcpHeader.Zero()
+	tcpHdr.srcPort = 49152u16
+	tcpHdr.dstPort = 443u16
+	tcpHdr.seqNum = 1000u32
+	tcpHdr.ackNum = 2000u32
+	tcpHdr.flags = TCP_FLAG_ACK | TCP_FLAG_PSH
+	tcpHdr.windowSize = 65535u16
+	let tcpLen = match WriteTcpPacketIpv4(
+		srcIp,
+		dstIp,
+		tcpHdr,
+		emptyOpts.AsSlice(),
+		payload.AsSlice(),
+		frame.AsSlice()[ethLen + ipLen..128],
+		true,
+	) {
+		.Ok(n) => n
+		.Err(_) => panic "tcp build failed"
+	}
+	let totalLen = ethLen + ipLen + tcpLen
+	let wire = frame.AsSlice()[0..totalLen]
+	b.SetBytes(totalLen)
+	b.Iter { =>
+		let pkt = match ParseEthernetPacket(wire) {
+			.Ok(p) => p
+			.Err(_) => panic "parse failed"
+		}
+		b.Keep(pkt.FlowHash())
+	}
+}
+
+@Bench
+fun BenchBuildEthIpv4Udp(b: ^testing.Bench) {
+	let frame = BenchZeroBytes(128)
+	let eth = EthernetHeader{
+		dstMac: MakeMac(0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8)
+		srcMac: MakeMac(0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xAAu8, 0xBBu8)
+		vlanCount: 0u8
+		outerVlan: VlanTag.Zero()
+		innerVlan: VlanTag.Zero()
+		etherType: ETHER_TYPE_IPV4
+		headerLen: 14
+	}
+	let srcIp = MakeIpv4(192u8, 168u8, 1u8, 10u8)
+	let dstIp = MakeIpv4(192u8, 168u8, 1u8, 20u8)
+	let emptyOpts = BenchZeroBytes(0)
+	let payload = BenchFillBytes(64, 0x2222u32)
+	var ipHdr = Ipv4Header.Zero()
+	ipHdr.totalLen = (20 + 8 + 64) as U16
+	ipHdr.ttl = 64u8
+	ipHdr.protocol = IP_PROTO_UDP
+	ipHdr.srcIp = srcIp
+	ipHdr.dstIp = dstIp
+	let totalLen = 14 + 20 + 8 + 64
+	let sl = frame.AsSlice()
+	let pSl = payload.AsSlice()
+	let oSl = emptyOpts.AsSlice()
+	b.SetBytes(totalLen)
+	b.Iter { =>
+		let l2 = match WriteEthernetHeader(eth, sl) {
+			.Ok(n) => n
+			.Err(_) => panic "l2 failed"
+		}
+		let l3 = match WriteIpv4Header(ipHdr, oSl, sl[l2..128], true) {
+			.Ok(n) => n
+			.Err(_) => panic "l3 failed"
+		}
+		let l4 = match WriteUdpPacketIpv4(srcIp, dstIp, 12345u16, 53u16, pSl, sl[l2 + l3..128], true) {
+			.Ok(n) => n
+			.Err(_) => panic "l4 failed"
+		}
+		b.Keep(sl[l2 + l3 + l4 - 1])
+	}
+}
+
+@Bench
+fun BenchParseIpv6Tcp5Tuple(b: ^testing.Bench) {
+	let pktBuf = BenchZeroBytes(160)
+	let srcIp = MakeIpv6(0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16)
+	let dstIp = MakeIpv6(0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 2u16)
+	let emptyOpts = BenchZeroBytes(0)
+	let payload = BenchFillBytes(64, 0x3333u32)
+	let ip6 = Ipv6Header{
+		version: 6u8
+		trafficClass: 0u8
+		flowLabel: 0x12345u32
+		payloadLen: (20 + 64) as U16
+		nextHeader: IP_PROTO_TCP
+		hopLimit: 64u8
+		srcIp: srcIp
+		dstIp: dstIp
+	}
+	let l3 = match WriteIpv6Header(ip6, pktBuf.AsSlice()) {
+		.Ok(n) => n
+		.Err(_) => panic "ipv6 build failed"
+	}
+	var tcpHdr = TcpHeader.Zero()
+	tcpHdr.srcPort = 51515u16
+	tcpHdr.dstPort = 443u16
+	tcpHdr.flags = TCP_FLAG_ACK
+	let l4 = match WriteTcpPacketIpv6(srcIp, dstIp, tcpHdr, emptyOpts.AsSlice(), payload.AsSlice(), pktBuf.AsSlice()[l3..160], true) {
+		.Ok(n) => n
+		.Err(_) => panic "tcp6 build failed"
+	}
+	let totalLen = l3 + l4
+	let wire = pktBuf.AsSlice()[0..totalLen]
+	b.SetBytes(totalLen)
+	b.Iter { =>
+		let pkt = match ParseIpPacket(wire) {
+			.Ok(p) => p
+			.Err(_) => panic "parse6 failed"
+		}
+		b.Keep(pkt.FlowHash())
+	}
+}

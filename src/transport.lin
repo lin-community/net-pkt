@@ -1,0 +1,709 @@
+//! L4 transport & control protocol parsers and writers: ICMPv4, ICMPv6, UDP, and TCP
+//! (including bounded TCP option parsing immune to zero-length option infinite loops).
+@file:NoGC
+
+/// Fixed ICMPv4 header size in bytes.
+pub const ICMP_HEADER_LEN: I64 = 8
+
+/// ICMPv4 Echo Reply type (0).
+pub const ICMP_TYPE_ECHO_REPLY: U8 = 0u8
+
+/// ICMPv4 Destination Unreachable type (3).
+pub const ICMP_TYPE_DEST_UNREACHABLE: U8 = 3u8
+
+/// ICMPv4 Echo Request type (8).
+pub const ICMP_TYPE_ECHO_REQUEST: U8 = 8u8
+
+/// ICMPv4 Time Exceeded type (11).
+pub const ICMP_TYPE_TIME_EXCEEDED: U8 = 11u8
+
+/// Fixed ICMPv6 header size in bytes.
+pub const ICMPV6_HEADER_LEN: I64 = 8
+
+/// ICMPv6 Destination Unreachable type (1).
+pub const ICMPV6_TYPE_DEST_UNREACHABLE: U8 = 1u8
+
+/// ICMPv6 Packet Too Big type (2).
+pub const ICMPV6_TYPE_PACKET_TOO_BIG: U8 = 2u8
+
+/// ICMPv6 Time Exceeded type (3).
+pub const ICMPV6_TYPE_TIME_EXCEEDED: U8 = 3u8
+
+/// ICMPv6 Echo Request type (128).
+pub const ICMPV6_TYPE_ECHO_REQUEST: U8 = 128u8
+
+/// ICMPv6 Echo Reply type (129).
+pub const ICMPV6_TYPE_ECHO_REPLY: U8 = 129u8
+
+/// ICMPv6 Neighbor Solicitation type (135).
+pub const ICMPV6_TYPE_NEIGHBOR_SOLICIT: U8 = 135u8
+
+/// ICMPv6 Neighbor Advertisement type (136).
+pub const ICMPV6_TYPE_NEIGHBOR_ADVERT: U8 = 136u8
+
+/// Fixed UDP header size in bytes.
+pub const UDP_HEADER_LEN: I64 = 8
+
+/// Minimum TCP header size in bytes (`dataOffset = 5`).
+pub const TCP_MIN_HEADER_LEN: I64 = 20
+
+/// Maximum TCP header size in bytes (`dataOffset = 15`).
+pub const TCP_MAX_HEADER_LEN: I64 = 60
+
+/// Maximum TCP options byte length (`60 - 20 = 40`).
+pub const TCP_MAX_OPTIONS_LEN: I64 = 40
+
+/// TCP control flag bitmasks.
+pub const TCP_FLAG_FIN: U8 = 0x01u8
+pub const TCP_FLAG_SYN: U8 = 0x02u8
+pub const TCP_FLAG_RST: U8 = 0x04u8
+pub const TCP_FLAG_PSH: U8 = 0x08u8
+pub const TCP_FLAG_ACK: U8 = 0x10u8
+pub const TCP_FLAG_URG: U8 = 0x20u8
+pub const TCP_FLAG_ECE: U8 = 0x40u8
+pub const TCP_FLAG_CWR: U8 = 0x80u8
+
+/// Standard TCP option kind numbers.
+pub const TCP_OPT_EOL: U8 = 0u8
+pub const TCP_OPT_NOP: U8 = 1u8
+pub const TCP_OPT_MSS: U8 = 2u8
+pub const TCP_OPT_WSCALE: U8 = 3u8
+pub const TCP_OPT_SACK_PERMITTED: U8 = 4u8
+pub const TCP_OPT_TIMESTAMP: U8 = 8u8
+
+// --- ICMPv4 ---
+
+/// Parsed 8-byte ICMPv4 header (RFC 792).
+pub struct Icmpv4Header {
+	pub icmpType: U8
+	pub code: U8
+	pub checksum: U16
+	pub restOfHeader: U32
+}
+
+def Icmpv4Header {
+	/// Returns a zero-initialized `Icmpv4Header`.
+	@Inline
+	pub fun Zero() -> Icmpv4Header {
+		Icmpv4Header{
+			icmpType: 0u8
+			code: 0u8
+			checksum: 0u16
+			restOfHeader: 0u32
+		}
+	}
+
+	/// Constructs an ICMPv4 Echo Request/Reply header from `(icmpType, id, seq)`.
+	pub fun Echo(icmpType: U8, id: U16, seq: U16) -> Icmpv4Header {
+		Icmpv4Header{
+			icmpType: icmpType
+			code: 0u8
+			checksum: 0u16
+			restOfHeader: ((id as U32) << 16u32) | (seq as U32)
+		}
+	}
+
+	/// Returns the 16-bit Echo Identifier from `restOfHeader`.
+	@Inline
+	pub fun EchoId(self) -> U16 {
+		((self.restOfHeader >> 16u32) & 0xFFFFu32) as U16
+	}
+
+	/// Returns the 16-bit Echo Sequence Number from `restOfHeader`.
+	@Inline
+	pub fun EchoSeq(self) -> U16 {
+		(self.restOfHeader & 0xFFFFu32) as U16
+	}
+}
+
+/// Parses an 8-byte ICMPv4 header from `buf`.
+pub fun ParseIcmpv4Header(buf: Slice[U8]) -> Icmpv4Header ! PktError {
+	if !HasBytes(buf.Len(), 0, ICMP_HEADER_LEN) {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated ICMPv4 header (< 8 bytes)"))
+	}
+	.Ok(Icmpv4Header{
+		icmpType: buf[0]
+		code: buf[1]
+		checksum: GetU16Be(buf, 2)
+		restOfHeader: GetU32Be(buf, 4)
+	})
+}
+
+/// Writes an ICMPv4 header and payload into `dst`, optionally computing the ICMPv4 checksum.
+pub fun WriteIcmpv4Packet(
+	hdr: Icmpv4Header,
+	payload: Slice[U8],
+	dst: Slice[U8],
+	computeChecksum: Bool,
+) -> I64 ! PktError {
+	let pLen = payload.Len()
+	if !HasBytes(dst.Len(), 0, ICMP_HEADER_LEN) || !HasBytes(dst.Len(), ICMP_HEADER_LEN, pLen) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for ICMPv4 packet"))
+	}
+	let totalLen = ICMP_HEADER_LEN + pLen
+	dst[0] = hdr.icmpType
+	dst[1] = hdr.code
+	PutU16Be(dst, 2, if computeChecksum { 0u16 } else { hdr.checksum })
+	PutU32Be(dst, 4, hdr.restOfHeader)
+	if pLen > 0 {
+		try CopyInto(dst, ICMP_HEADER_LEN, payload)
+	}
+	if computeChecksum {
+		let csum = Icmpv4Checksum(dst[0..totalLen])
+		PutU16Be(dst, 2, csum)
+	}
+	.Ok(totalLen)
+}
+
+// --- ICMPv6 ---
+
+/// Parsed 8-byte ICMPv6 header (RFC 4443).
+pub struct Icmpv6Header {
+	pub icmpType: U8
+	pub code: U8
+	pub checksum: U16
+	pub restOfHeader: U32
+}
+
+def Icmpv6Header {
+	/// Returns a zero-initialized `Icmpv6Header`.
+	@Inline
+	pub fun Zero() -> Icmpv6Header {
+		Icmpv6Header{
+			icmpType: 0u8
+			code: 0u8
+			checksum: 0u16
+			restOfHeader: 0u32
+		}
+	}
+
+	/// Constructs an ICMPv6 Echo Request/Reply header from `(icmpType, id, seq)`.
+	pub fun Echo(icmpType: U8, id: U16, seq: U16) -> Icmpv6Header {
+		Icmpv6Header{
+			icmpType: icmpType
+			code: 0u8
+			checksum: 0u16
+			restOfHeader: ((id as U32) << 16u32) | (seq as U32)
+		}
+	}
+
+	/// Returns the 16-bit Echo Identifier from `restOfHeader`.
+	@Inline
+	pub fun EchoId(self) -> U16 {
+		((self.restOfHeader >> 16u32) & 0xFFFFu32) as U16
+	}
+
+	/// Returns the 16-bit Echo Sequence Number from `restOfHeader`.
+	@Inline
+	pub fun EchoSeq(self) -> U16 {
+		(self.restOfHeader & 0xFFFFu32) as U16
+	}
+}
+
+/// Parses an 8-byte ICMPv6 header from `buf`.
+pub fun ParseIcmpv6Header(buf: Slice[U8]) -> Icmpv6Header ! PktError {
+	if !HasBytes(buf.Len(), 0, ICMPV6_HEADER_LEN) {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated ICMPv6 header (< 8 bytes)"))
+	}
+	.Ok(Icmpv6Header{
+		icmpType: buf[0]
+		code: buf[1]
+		checksum: GetU16Be(buf, 2)
+		restOfHeader: GetU32Be(buf, 4)
+	})
+}
+
+/// Writes an ICMPv6 header and payload into `dst`, optionally computing the IPv6 pseudo-header checksum.
+pub fun WriteIcmpv6Packet(
+	srcIp: Array[U8, 16],
+	dstIp: Array[U8, 16],
+	hdr: Icmpv6Header,
+	payload: Slice[U8],
+	dst: Slice[U8],
+	computeChecksum: Bool,
+) -> I64 ! PktError {
+	let pLen = payload.Len()
+	if !HasBytes(dst.Len(), 0, ICMPV6_HEADER_LEN) || !HasBytes(dst.Len(), ICMPV6_HEADER_LEN, pLen) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for ICMPv6 packet"))
+	}
+	let totalLen = ICMPV6_HEADER_LEN + pLen
+	if totalLen > 65535 {
+		return .Err(NewPktError(.PayloadTooLarge, "net-pkt: ICMPv6 packet exceeds 65535 bytes"))
+	}
+	dst[0] = hdr.icmpType
+	dst[1] = hdr.code
+	PutU16Be(dst, 2, if computeChecksum { 0u16 } else { hdr.checksum })
+	PutU32Be(dst, 4, hdr.restOfHeader)
+	if pLen > 0 {
+		try CopyInto(dst, ICMPV6_HEADER_LEN, payload)
+	}
+	if computeChecksum {
+		let csum = Icmpv6Checksum(srcIp, dstIp, dst[0..totalLen])
+		PutU16Be(dst, 2, csum)
+	}
+	.Ok(totalLen)
+}
+
+// --- UDP ---
+
+/// Parsed 8-byte UDP header (RFC 768).
+pub struct UdpHeader {
+	pub srcPort: U16
+	pub dstPort: U16
+	pub length: U16
+	pub checksum: U16
+}
+
+def UdpHeader {
+	/// Returns a zero-initialized `UdpHeader`.
+	@Inline
+	pub fun Zero() -> UdpHeader {
+		UdpHeader{
+			srcPort: 0u16
+			dstPort: 0u16
+			length: 0u16
+			checksum: 0u16
+		}
+	}
+}
+
+/// Parses and validates an 8-byte UDP header from `buf` (`length >= 8` and `length <= buf.Len()`).
+pub fun ParseUdpHeader(buf: Slice[U8]) -> UdpHeader ! PktError {
+	let n = buf.Len()
+	if !HasBytes(n, 0, UDP_HEADER_LEN) {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated UDP header (< 8 bytes)"))
+	}
+	let length = GetU16Be(buf, 4)
+	let lenI64 = length as I64
+	if lenI64 < UDP_HEADER_LEN {
+		return .Err(NewPktError(.InvalidTotalLength, "net-pkt: UDP length < 8"))
+	}
+	if lenI64 > n {
+		return .Err(NewPktError(.InvalidTotalLength, "net-pkt: UDP length exceeds remaining buffer"))
+	}
+	.Ok(UdpHeader{
+		srcPort: GetU16Be(buf, 0)
+		dstPort: GetU16Be(buf, 2)
+		length: length
+		checksum: GetU16Be(buf, 6)
+	})
+}
+
+/// Returns the bounded UDP payload sub-slice `buf[8 .. hdr.length]`.
+pub fun UdpPayloadSlice(buf: Slice[U8], hdr: UdpHeader) -> Slice[U8] ! PktError {
+	let lenI64 = hdr.length as I64
+	if lenI64 < UDP_HEADER_LEN {
+		return .Err(NewPktError(.InvalidTotalLength, "net-pkt: UDP length < 8"))
+	}
+	BoundedSubSlice(buf, UDP_HEADER_LEN, lenI64 - UDP_HEADER_LEN)
+}
+
+/// Writes a raw 8-byte UDP header into `dst`.
+pub fun WriteUdpHeader(hdr: UdpHeader, dst: Slice[U8]) -> I64 ! PktError {
+	if !HasBytes(dst.Len(), 0, UDP_HEADER_LEN) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for UDP header"))
+	}
+	if hdr.length as I64 < UDP_HEADER_LEN {
+		return .Err(NewPktError(.InvalidTotalLength, "net-pkt: UDP length < 8"))
+	}
+	PutU16Be(dst, 0, hdr.srcPort)
+	PutU16Be(dst, 2, hdr.dstPort)
+	PutU16Be(dst, 4, hdr.length)
+	PutU16Be(dst, 6, hdr.checksum)
+	.Ok(UDP_HEADER_LEN)
+}
+
+/// Writes an IPv4 UDP datagram (header + payload) into `dst`, optionally computing the checksum.
+/// When `computeChecksum` is `true`, copies and checksums `payload` in a single pass.
+pub fun WriteUdpPacketIpv4(
+	srcIp: Array[U8, 4],
+	dstIp: Array[U8, 4],
+	srcPort: U16,
+	dstPort: U16,
+	payload: Slice[U8],
+	dst: Slice[U8],
+	computeChecksum: Bool,
+) -> I64 ! PktError {
+	let pLen = payload.Len()
+	if pLen > 65535 - UDP_HEADER_LEN {
+		return .Err(NewPktError(.PayloadTooLarge, "net-pkt: UDP payload exceeds 65527 bytes"))
+	}
+	let totalLen = UDP_HEADER_LEN + pLen
+	if !HasBytes(dst.Len(), 0, totalLen) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for UDP datagram"))
+	}
+	let totalU16 = totalLen as U16
+	PutU16Be(dst, 0, srcPort)
+	PutU16Be(dst, 2, dstPort)
+	PutU16Be(dst, 4, totalU16)
+	if !computeChecksum {
+		PutU16Be(dst, 6, 0u16)
+		if pLen > 0 {
+			try CopyInto(dst, UDP_HEADER_LEN, payload)
+		}
+		return .Ok(totalLen)
+	}
+
+	var hi: U64 = 0u64
+	var lo: U64 = 0u64
+	var i: I64 = 0
+	var d: I64 = UDP_HEADER_LEN
+	for pLen - i >= 2 {
+		let b0 = payload[i]
+		let b1 = payload[i + 1]
+		dst[d] = b0
+		dst[d + 1] = b1
+		hi += b0 as U64
+		lo += b1 as U64
+		i += 2
+		d += 2
+	}
+	if i < pLen {
+		let b0 = payload[i]
+		dst[d] = b0
+		hi += b0 as U64
+	}
+	var sum = Ipv4PseudoHeaderSum(srcIp, dstIp, IP_PROTO_UDP, totalU16)
+	sum += srcPort as U64 + dstPort as U64 + totalU16 as U64
+	sum += (hi << 8u64) + lo
+	let raw = FinishChecksum(sum)
+	let csum = if raw == 0u16 { 0xFFFFu16 } else { raw }
+	PutU16Be(dst, 6, csum)
+	.Ok(totalLen)
+}
+
+/// Writes an IPv6 UDP datagram (header + payload) into `dst`, computing the mandatory IPv6 checksum.
+pub fun WriteUdpPacketIpv6(
+	srcIp: Array[U8, 16],
+	dstIp: Array[U8, 16],
+	srcPort: U16,
+	dstPort: U16,
+	payload: Slice[U8],
+	dst: Slice[U8],
+) -> I64 ! PktError {
+	let pLen = payload.Len()
+	if pLen > 65535 - UDP_HEADER_LEN {
+		return .Err(NewPktError(.PayloadTooLarge, "net-pkt: UDP payload exceeds 65527 bytes"))
+	}
+	let totalLen = UDP_HEADER_LEN + pLen
+	if !HasBytes(dst.Len(), 0, totalLen) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for IPv6 UDP datagram"))
+	}
+	PutU16Be(dst, 0, srcPort)
+	PutU16Be(dst, 2, dstPort)
+	PutU16Be(dst, 4, totalLen as U16)
+	PutU16Be(dst, 6, 0u16)
+	if pLen > 0 {
+		try CopyInto(dst, UDP_HEADER_LEN, payload)
+	}
+	let csum = Ipv6UdpChecksum(srcIp, dstIp, dst[0..totalLen])
+	PutU16Be(dst, 6, csum)
+	.Ok(totalLen)
+}
+
+// --- TCP ---
+
+/// Parsed TCP header (20..60 bytes, RFC 9293).
+pub struct TcpHeader {
+	pub srcPort: U16
+	pub dstPort: U16
+	pub seqNum: U32
+	pub ackNum: U32
+	pub dataOffset: U8
+	pub flags: U8
+	pub windowSize: U16
+	pub checksum: U16
+	pub urgentPtr: U16
+	pub headerLen: I64
+	pub optionsOffset: I64
+	pub optionsLen: I64
+	pub payloadOffset: I64
+	pub payloadLen: I64
+}
+
+def TcpHeader {
+	/// Returns a zero-initialized `TcpHeader`.
+	@Inline
+	pub fun Zero() -> TcpHeader {
+		TcpHeader{
+			srcPort: 0u16
+			dstPort: 0u16
+			seqNum: 0u32
+			ackNum: 0u32
+			dataOffset: 0u8
+			flags: 0u8
+			windowSize: 0u16
+			checksum: 0u16
+			urgentPtr: 0u16
+			headerLen: 0
+			optionsOffset: 0
+			optionsLen: 0
+			payloadOffset: 0
+			payloadLen: 0
+		}
+	}
+
+	@Inline
+	pub fun HasFlag(self, flag: U8) -> Bool {
+		(self.flags & flag) != 0u8
+	}
+
+	@Inline
+	pub fun IsSyn(self) -> Bool {
+		self.HasFlag(TCP_FLAG_SYN)
+	}
+
+	@Inline
+	pub fun IsAck(self) -> Bool {
+		self.HasFlag(TCP_FLAG_ACK)
+	}
+
+	@Inline
+	pub fun IsFin(self) -> Bool {
+		self.HasFlag(TCP_FLAG_FIN)
+	}
+
+	@Inline
+	pub fun IsRst(self) -> Bool {
+		self.HasFlag(TCP_FLAG_RST)
+	}
+
+	@Inline
+	pub fun IsPsh(self) -> Bool {
+		self.HasFlag(TCP_FLAG_PSH)
+	}
+
+	@Inline
+	pub fun IsUrg(self) -> Bool {
+		self.HasFlag(TCP_FLAG_URG)
+	}
+
+	@Inline
+	pub fun IsEce(self) -> Bool {
+		self.HasFlag(TCP_FLAG_ECE)
+	}
+
+	@Inline
+	pub fun IsCwr(self) -> Bool {
+		self.HasFlag(TCP_FLAG_CWR)
+	}
+}
+
+/// Parsed common TCP header options (MSS, Window Scale, SACK-Permitted, Timestamps).
+pub struct TcpOptions {
+	pub hasMss: Bool
+	pub mss: U16
+	pub hasWindowScale: Bool
+	pub windowScale: U8
+	pub sackPermitted: Bool
+	pub hasTimestamp: Bool
+	pub tsVal: U32
+	pub tsEcr: U32
+}
+
+def TcpOptions {
+	/// Returns an empty `TcpOptions` value.
+	pub fun Empty() -> TcpOptions {
+		TcpOptions{
+			hasMss: false
+			mss: 0u16
+			hasWindowScale: false
+			windowScale: 0u8
+			sackPermitted: false
+			hasTimestamp: false
+			tsVal: 0u32
+			tsEcr: 0u32
+		}
+	}
+}
+
+/// Parses and validates a TCP header (`20..60` bytes) from `buf`.
+pub fun ParseTcpHeader(buf: Slice[U8]) -> TcpHeader ! PktError {
+	let n = buf.Len()
+	if !HasBytes(n, 0, TCP_MIN_HEADER_LEN) {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated TCP header (< 20 bytes)"))
+	}
+	let dataOffset = buf[12] >> 4u8
+	if dataOffset < 5u8 {
+		return .Err(NewPktError(.InvalidHeaderLength, "net-pkt: TCP dataOffset < 5"))
+	}
+	let hdrLen = dataOffset as I64 * 4
+	if !HasBytes(n, 0, hdrLen) {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: TCP buffer shorter than dataOffset*4"))
+	}
+	.Ok(TcpHeader{
+		srcPort: GetU16Be(buf, 0)
+		dstPort: GetU16Be(buf, 2)
+		seqNum: GetU32Be(buf, 4)
+		ackNum: GetU32Be(buf, 8)
+		dataOffset: dataOffset
+		flags: buf[13]
+		windowSize: GetU16Be(buf, 14)
+		checksum: GetU16Be(buf, 16)
+		urgentPtr: GetU16Be(buf, 18)
+		headerLen: hdrLen
+		optionsOffset: TCP_MIN_HEADER_LEN
+		optionsLen: hdrLen - TCP_MIN_HEADER_LEN
+		payloadOffset: hdrLen
+		payloadLen: n - hdrLen
+	})
+}
+
+/// Returns the TCP options sub-slice (`0..40` bytes).
+pub fun TcpOptionsSlice(buf: Slice[U8], hdr: TcpHeader) -> Slice[U8] ! PktError {
+	BoundedSubSlice(buf, hdr.optionsOffset, hdr.optionsLen)
+}
+
+/// Returns the TCP payload sub-slice.
+pub fun TcpPayloadSlice(buf: Slice[U8], hdr: TcpHeader) -> Slice[U8] ! PktError {
+	BoundedSubSlice(buf, hdr.payloadOffset, hdr.payloadLen)
+}
+
+/// Parses TCP options (MSS, WScale, SACK-Permitted, Timestamp) using a strictly bounded loop.
+/// Rejects malformed options with `len < 2` (preventing zero-length option infinite loops),
+/// out-of-bounds lengths, or wrong fixed lengths for known option kinds.
+pub fun ParseTcpOptions(opts: Slice[U8]) -> TcpOptions ! PktError {
+	let n = opts.Len()
+	if n > TCP_MAX_OPTIONS_LEN {
+		return .Err(NewPktError(.MalformedOption, "net-pkt: TCP options exceed 40 bytes"))
+	}
+	var res = TcpOptions.Empty()
+	var off: I64 = 0
+	var steps: I64 = 0
+
+	for off < n && steps < TCP_MAX_OPTIONS_LEN {
+		steps += 1
+		let kind = opts[off]
+		if kind == TCP_OPT_EOL {
+			break
+		}
+		if kind == TCP_OPT_NOP {
+			off += 1
+			continue
+		}
+		if !HasBytes(n, off, 2) {
+			return .Err(NewPktError(.MalformedOption, "net-pkt: truncated TCP option length byte"))
+		}
+		let optLen = opts[off + 1] as I64
+		if optLen < 2 {
+			return .Err(NewPktError(.MalformedOption, "net-pkt: TCP option length < 2"))
+		}
+		if !HasBytes(n, off, optLen) {
+			return .Err(NewPktError(.MalformedOption, "net-pkt: TCP option length exceeds remaining option bytes"))
+		}
+		if kind == TCP_OPT_MSS {
+			if optLen != 4 {
+				return .Err(NewPktError(.MalformedOption, "net-pkt: TCP MSS option length != 4"))
+			}
+			res.hasMss = true
+			res.mss = GetU16Be(opts, off + 2)
+		} else if kind == TCP_OPT_WSCALE {
+			if optLen != 3 {
+				return .Err(NewPktError(.MalformedOption, "net-pkt: TCP WScale option length != 3"))
+			}
+			res.hasWindowScale = true
+			res.windowScale = opts[off + 2]
+		} else if kind == TCP_OPT_SACK_PERMITTED {
+			if optLen != 2 {
+				return .Err(NewPktError(.MalformedOption, "net-pkt: TCP SACK-Permitted option length != 2"))
+			}
+			res.sackPermitted = true
+		} else if kind == TCP_OPT_TIMESTAMP {
+			if optLen != 10 {
+				return .Err(NewPktError(.MalformedOption, "net-pkt: TCP Timestamp option length != 10"))
+			}
+			res.hasTimestamp = true
+			res.tsVal = GetU32Be(opts, off + 2)
+			res.tsEcr = GetU32Be(opts, off + 6)
+		}
+		off += optLen
+	}
+	.Ok(res)
+}
+
+/// Writes a TCP header and optional 4-byte-aligned options into `dst`.
+/// Returns the written TCP header length (`20..60`).
+pub fun WriteTcpHeader(hdr: TcpHeader, options: Slice[U8], dst: Slice[U8]) -> I64 ! PktError {
+	let optLen = options.Len()
+	if optLen > TCP_MAX_OPTIONS_LEN || (optLen & 3) != 0 {
+		return .Err(NewPktError(.InvalidHeaderLength, "net-pkt: TCP options must be 0..40 bytes and 4-byte aligned"))
+	}
+	let hdrLen = TCP_MIN_HEADER_LEN + optLen
+	if !HasBytes(dst.Len(), 0, hdrLen) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for TCP header"))
+	}
+	let dataOff = (hdrLen / 4) as U8
+	PutU16Be(dst, 0, hdr.srcPort)
+	PutU16Be(dst, 2, hdr.dstPort)
+	PutU32Be(dst, 4, hdr.seqNum)
+	PutU32Be(dst, 8, hdr.ackNum)
+	dst[12] = dataOff << 4u8
+	dst[13] = hdr.flags
+	PutU16Be(dst, 14, hdr.windowSize)
+	PutU16Be(dst, 16, hdr.checksum)
+	PutU16Be(dst, 18, hdr.urgentPtr)
+	if optLen > 0 {
+		try CopyInto(dst, TCP_MIN_HEADER_LEN, options)
+	}
+	.Ok(hdrLen)
+}
+
+/// Writes an IPv4 TCP segment (header + options + payload) into `dst` and optionally computes checksum.
+pub fun WriteTcpPacketIpv4(
+	srcIp: Array[U8, 4],
+	dstIp: Array[U8, 4],
+	hdr: TcpHeader,
+	options: Slice[U8],
+	payload: Slice[U8],
+	dst: Slice[U8],
+	computeChecksum: Bool,
+) -> I64 ! PktError {
+	let hdrLen = try WriteTcpHeader(hdr, options, dst)
+	let pLen = payload.Len()
+	if !HasBytes(dst.Len(), hdrLen, pLen) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for TCP segment"))
+	}
+	let totalLen = hdrLen + pLen
+	if totalLen > 65535 {
+		return .Err(NewPktError(.PayloadTooLarge, "net-pkt: IPv4 TCP segment exceeds 65535 bytes"))
+	}
+	if pLen > 0 {
+		try CopyInto(dst, hdrLen, payload)
+	}
+	if computeChecksum {
+		PutU16Be(dst, 16, 0u16)
+		let csum = Ipv4TcpChecksum(srcIp, dstIp, dst[0..totalLen])
+		PutU16Be(dst, 16, csum)
+	}
+	.Ok(totalLen)
+}
+
+/// Writes an IPv6 TCP segment (header + options + payload) into `dst` and optionally computes checksum.
+pub fun WriteTcpPacketIpv6(
+	srcIp: Array[U8, 16],
+	dstIp: Array[U8, 16],
+	hdr: TcpHeader,
+	options: Slice[U8],
+	payload: Slice[U8],
+	dst: Slice[U8],
+	computeChecksum: Bool,
+) -> I64 ! PktError {
+	let hdrLen = try WriteTcpHeader(hdr, options, dst)
+	let pLen = payload.Len()
+	if !HasBytes(dst.Len(), hdrLen, pLen) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for IPv6 TCP segment"))
+	}
+	let totalLen = hdrLen + pLen
+	if totalLen > 65535 {
+		return .Err(NewPktError(.PayloadTooLarge, "net-pkt: IPv6 TCP segment exceeds 65535 bytes"))
+	}
+	if pLen > 0 {
+		try CopyInto(dst, hdrLen, payload)
+	}
+	if computeChecksum {
+		PutU16Be(dst, 16, 0u16)
+		let csum = Ipv6TcpChecksum(srcIp, dstIp, dst[0..totalLen])
+		PutU16Be(dst, 16, csum)
+	}
+	.Ok(totalLen)
+}

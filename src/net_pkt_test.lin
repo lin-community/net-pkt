@@ -1,0 +1,1115 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MakeZeroList(n: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0u8)
+		i += 1
+	}
+	out
+}
+
+fun FillPseudoRandom(buf: Slice[U8], seed: U32) {
+	var state = seed * 1664525u32 + 1013904223u32
+	var i: I64 = 0
+	for i < buf.Len() {
+		state = state * 1664525u32 + 1013904223u32
+		buf[i] = ((state >> 16u32) & 0xFFu32) as U8
+		i += 1
+	}
+}
+
+fun RefInternetChecksum(data: Slice[U8]) -> U16 {
+	var sum: U64 = 0u64
+	let n = data.Len()
+	var i: I64 = 0
+	for n - i >= 2 {
+		sum += ((data[i] as U64) << 8u64) | (data[i + 1] as U64)
+		i += 2
+	}
+	if i < n {
+		sum += (data[i] as U64) << 8u64
+	}
+	for (sum >> 16u64) != 0u64 {
+		sum = (sum & 0xFFFFu64) + (sum >> 16u64)
+	}
+	(~sum & 0xFFFFu64) as U16
+}
+
+fun IsErrKind[T](res: T ! PktError, expected: PktErrorKind) -> Bool {
+	match res {
+		.Ok(_) => false
+		.Err(e) => e.kind == expected
+	}
+}
+
+fun MakeMac(b0: U8, b1: U8, b2: U8, b3: U8, b4: U8, b5: U8) -> Array[U8, 6] {
+	var out: Array[U8, 6] = Array.Zero()
+	out[0] = b0
+	out[1] = b1
+	out[2] = b2
+	out[3] = b3
+	out[4] = b4
+	out[5] = b5
+	out
+}
+
+fun MakeIpv4(a: U8, b: U8, c: U8, d: U8) -> Array[U8, 4] {
+	var out: Array[U8, 4] = Array.Zero()
+	out[0] = a
+	out[1] = b
+	out[2] = c
+	out[3] = d
+	out
+}
+
+fun MakeIpv6(hi0: U16, hi1: U16, hi2: U16, hi3: U16, lo0: U16, lo1: U16, lo2: U16, lo3: U16) -> Array[U8, 16] {
+	var out: Array[U8, 16] = Array.Zero()
+	out[0] = (hi0 >> 8u16) as U8
+	out[1] = (hi0 & 0xFFu16) as U8
+	out[2] = (hi1 >> 8u16) as U8
+	out[3] = (hi1 & 0xFFu16) as U8
+	out[4] = (hi2 >> 8u16) as U8
+	out[5] = (hi2 & 0xFFu16) as U8
+	out[6] = (hi3 >> 8u16) as U8
+	out[7] = (hi3 & 0xFFu16) as U8
+	out[8] = (lo0 >> 8u16) as U8
+	out[9] = (lo0 & 0xFFu16) as U8
+	out[10] = (lo1 >> 8u16) as U8
+	out[11] = (lo1 & 0xFFu16) as U8
+	out[12] = (lo2 >> 8u16) as U8
+	out[13] = (lo2 & 0xFFu16) as U8
+	out[14] = (lo3 >> 8u16) as U8
+	out[15] = (lo3 & 0xFFu16) as U8
+	out
+}
+
+fun MacEq(a: Array[U8, 6], b: Array[U8, 6]) -> Bool {
+	var i: I64 = 0
+	for i < 6 {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun Ipv4Eq(a: Array[U8, 4], b: Array[U8, 4]) -> Bool {
+	a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+fun Ipv6Eq(a: Array[U8, 16], b: Array[U8, 16]) -> Bool {
+	var i: I64 = 0
+	for i < 16 {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@Test
+fun TestRfc1071ChecksumVectors(t: ^testing.Test) {
+	// RFC 1071 Section 3 canonical example:
+	// 00 01 f2 03 f4 f5 f6 f7 -> sum = 0x2ddf0 -> folded 0xddf2 -> ~ = 0x220d
+	var vec: Array[U8, 8] = Array.Zero()
+	vec[0] = 0x00u8
+	vec[1] = 0x01u8
+	vec[2] = 0xF2u8
+	vec[3] = 0x03u8
+	vec[4] = 0xF4u8
+	vec[5] = 0xF5u8
+	vec[6] = 0xF6u8
+	vec[7] = 0xF7u8
+	t.Equal(InternetChecksum(vec.AsSlice()), 0x220Du16)
+
+	// Append checksum in big-endian and verify RFC 1071 verification == true
+	var vecWithCsum: Array[U8, 10] = Array.Zero()
+	var i: I64 = 0
+	for i < 8 {
+		vecWithCsum[i] = vec[i]
+		i += 1
+	}
+	vecWithCsum[8] = 0x22u8
+	vecWithCsum[9] = 0x0Du8
+	t.Assert(VerifyChecksum(vecWithCsum.AsSlice()))
+
+	// Flip 1 bit -> verify fails
+	vecWithCsum[3] = vecWithCsum[3] ^ 0x01u8
+	t.Assert(!VerifyChecksum(vecWithCsum.AsSlice()))
+
+	// Standard RFC 791 IPv4 header test vector:
+	// 45 00 00 73 00 00 40 00 40 11 b8 61 c0 a8 00 01 c0 a8 00 c7 -> checksum 0xb861
+	var ipHdr: Array[U8, 20] = Array.Zero()
+	ipHdr[0] = 0x45u8
+	ipHdr[1] = 0x00u8
+	ipHdr[2] = 0x00u8
+	ipHdr[3] = 0x73u8
+	ipHdr[4] = 0x00u8
+	ipHdr[5] = 0x00u8
+	ipHdr[6] = 0x40u8
+	ipHdr[7] = 0x00u8
+	ipHdr[8] = 0x40u8
+	ipHdr[9] = 0x11u8
+	ipHdr[10] = 0xB8u8
+	ipHdr[11] = 0x61u8
+	ipHdr[12] = 0xC0u8
+	ipHdr[13] = 0xA8u8
+	ipHdr[14] = 0x00u8
+	ipHdr[15] = 0x01u8
+	ipHdr[16] = 0xC0u8
+	ipHdr[17] = 0xA8u8
+	ipHdr[18] = 0x00u8
+	ipHdr[19] = 0xC7u8
+	t.Equal(Ipv4HeaderChecksum(ipHdr.AsSlice()), 0xB861u16)
+	t.Assert(VerifyIpv4HeaderChecksum(ipHdr.AsSlice()))
+	ipHdr[8] = 0x3Fu8 // TTL decremented without updating checksum
+	t.Assert(!VerifyIpv4HeaderChecksum(ipHdr.AsSlice()))
+
+	// Odd lengths & edge lengths 0..67 against reference
+	let scratch = MakeZeroList(67)
+	FillPseudoRandom(scratch.AsSlice(), 0x12345678u32)
+	var len: I64 = 0
+	for len <= 67 {
+		let sl = scratch.AsSlice()[0..len]
+		t.Equal(InternetChecksum(sl), RefInternetChecksum(sl))
+		len += 1
+	}
+
+	// All-0xFF high-carry stress + 65535 & 65536 bytes against reference
+	let big = MakeZeroList(65536)
+	var j: I64 = 0
+	for j < 65536 {
+		big[j] = 0xFFu8
+		j += 1
+	}
+	t.Equal(InternetChecksum(big.AsSlice()), 0x0000u16)
+	t.Equal(InternetChecksum(big.AsSlice()[0..65535]), RefInternetChecksum(big.AsSlice()[0..65535]))
+
+	FillPseudoRandom(big.AsSlice(), 0xCAFEBABEu32)
+	t.Equal(InternetChecksum(big.AsSlice()), RefInternetChecksum(big.AsSlice()))
+	t.Equal(InternetChecksum(big.AsSlice()[0..65535]), RefInternetChecksum(big.AsSlice()[0..65535]))
+
+	// Incremental multi-chunk accumulation (even chunk boundaries)
+	var acc = InternetChecksumAdd(0u64, big.AsSlice()[0..1024])
+	acc = InternetChecksumAdd(acc, big.AsSlice()[1024..4096])
+	acc = InternetChecksumAdd(acc, big.AsSlice()[4096..65536])
+	t.Equal(FinishChecksum(acc), RefInternetChecksum(big.AsSlice()))
+}
+
+@Test
+fun TestEthernetVlanQinQAndArpRoundTrip(t: ^testing.Test) {
+	let dst = MakeMac(0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8)
+	let src = MakeMac(0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xAAu8, 0xBBu8)
+	let buf: Array[U8, 64] = Array.Zero()
+
+	// 1) Plain Ethernet II
+	let plain = EthernetHeader{
+		dstMac: dst
+		srcMac: src
+		vlanCount: 0u8
+		outerVlan: VlanTag.Zero()
+		innerVlan: VlanTag.Zero()
+		etherType: ETHER_TYPE_IPV4
+		headerLen: 14
+	}
+	let n0 = match WriteEthernetHeader(plain, buf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	t.Equal(n0, 14)
+	let parsed0 = match ParseEthernetHeader(buf.AsSlice()[0..n0]) {
+		.Ok(h) => h
+		.Err(e) => panic e.message
+	}
+	t.Assert(MacEq(parsed0.dstMac, dst))
+	t.Assert(MacEq(parsed0.srcMac, src))
+	t.Equal(parsed0.vlanCount, 0u8)
+	t.Equal(parsed0.etherType, ETHER_TYPE_IPV4)
+	t.Equal(parsed0.headerLen, 14)
+
+	// 2) Single 802.1Q VLAN
+	let singleVlan = EthernetHeader{
+		dstMac: dst
+		srcMac: src
+		vlanCount: 1u8
+		outerVlan: VlanTag{
+			tpid: ETHER_TYPE_VLAN
+			pcp: 5u8
+			dei: true
+			vid: 100u16
+		}
+		innerVlan: VlanTag.Zero()
+		etherType: ETHER_TYPE_IPV6
+		headerLen: 18
+	}
+	let n1 = match WriteEthernetHeader(singleVlan, buf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	t.Equal(n1, 18)
+	let parsed1 = match ParseEthernetHeader(buf.AsSlice()[0..n1]) {
+		.Ok(h) => h
+		.Err(e) => panic e.message
+	}
+	t.Equal(parsed1.vlanCount, 1u8)
+	t.Equal(parsed1.outerVlan.tpid, ETHER_TYPE_VLAN)
+	t.Equal(parsed1.outerVlan.pcp, 5u8)
+	t.Assert(parsed1.outerVlan.dei)
+	t.Equal(parsed1.outerVlan.vid, 100u16)
+	t.Equal(parsed1.etherType, ETHER_TYPE_IPV6)
+	t.Equal(parsed1.headerLen, 18)
+
+	// 3) QinQ Double-VLAN (802.1ad outer + 802.1Q inner)
+	let qinq = EthernetHeader{
+		dstMac: dst
+		srcMac: src
+		vlanCount: 2u8
+		outerVlan: VlanTag{
+			tpid: ETHER_TYPE_QINQ
+			pcp: 7u8
+			dei: false
+			vid: 4094u16
+		}
+		innerVlan: VlanTag{
+			tpid: ETHER_TYPE_VLAN
+			pcp: 2u8
+			dei: true
+			vid: 42u16
+		}
+		etherType: ETHER_TYPE_ARP
+		headerLen: 22
+	}
+	let n2 = match WriteEthernetHeader(qinq, buf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	t.Equal(n2, 22)
+
+	// Append ARP Reply after QinQ Ethernet header and inspect via ParseEthernetPacket
+	let senderIp = MakeIpv4(192u8, 168u8, 1u8, 1u8)
+	let targetIp = MakeIpv4(192u8, 168u8, 1u8, 254u8)
+	let arpReply = ArpPacket.Reply(src, senderIp, dst, targetIp)
+	let nArp = match WriteArpPacket(arpReply, buf.AsSlice()[n2..64]) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	t.Equal(nArp, 28)
+
+	let pkt = match ParseEthernetPacket(buf.AsSlice()[0..n2 + nArp]) {
+		.Ok(p) => p
+		.Err(e) => panic e.message
+	}
+	t.Assert(pkt.hasEth)
+	t.Equal(pkt.eth.vlanCount, 2u8)
+	t.Equal(pkt.eth.outerVlan.tpid, ETHER_TYPE_QINQ)
+	t.Equal(pkt.eth.outerVlan.vid, 4094u16)
+	t.Equal(pkt.eth.innerVlan.tpid, ETHER_TYPE_VLAN)
+	t.Equal(pkt.eth.innerVlan.vid, 42u16)
+	t.Assert(pkt.l3Kind == .Arp)
+	t.Equal(pkt.arp.operation, ARP_OP_REPLY)
+	t.Assert(MacEq(pkt.arp.senderMac, src))
+	t.Assert(Ipv4Eq(pkt.arp.senderIp, senderIp))
+	t.Assert(MacEq(pkt.arp.targetMac, dst))
+	t.Assert(Ipv4Eq(pkt.arp.targetIp, targetIp))
+	t.Assert(!pkt.hasFlow)
+
+	// ARP Request round-trip
+	let arpReq = ArpPacket.Request(src, senderIp, targetIp)
+	let arpBuf: Array[U8, 28] = Array.Zero()
+	let nr = match WriteArpPacket(arpReq, arpBuf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	t.Equal(nr, 28)
+	let parsedReq = match ParseArpPacket(arpBuf.AsSlice()) {
+		.Ok(a) => a
+		.Err(e) => panic e.message
+	}
+	t.Equal(parsedReq.operation, ARP_OP_REQUEST)
+	t.Assert(Ipv4Eq(parsedReq.targetIp, targetIp))
+
+	// Triple VLAN tag must be rejected with TooManyVlanTags
+	var triple: Array[U8, 32] = Array.Zero()
+	triple[12] = 0x88u8
+	triple[13] = 0xA8u8
+	triple[16] = 0x81u8
+	triple[17] = 0x00u8
+	triple[20] = 0x81u8
+	triple[21] = 0x00u8
+	triple[24] = 0x08u8
+	triple[25] = 0x00u8
+	t.Assert(IsErrKind(ParseEthernetHeader(triple.AsSlice()), .TooManyVlanTags))
+}
+
+@Test
+fun TestEthVlanIpv4TcpWithOptionsRoundTrip(t: ^testing.Test) {
+	let frame: Array[U8, 256] = Array.Zero()
+	let eth = EthernetHeader{
+		dstMac: MakeMac(0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 0xEEu8, 0xFFu8)
+		srcMac: MakeMac(0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8)
+		vlanCount: 1u8
+		outerVlan: VlanTag{
+			tpid: ETHER_TYPE_VLAN
+			pcp: 3u8
+			dei: false
+			vid: 2024u16
+		}
+		innerVlan: VlanTag.Zero()
+		etherType: ETHER_TYPE_IPV4
+		headerLen: 18
+	}
+	let ethLen = match WriteEthernetHeader(eth, frame.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	t.Equal(ethLen, 18)
+
+	// 20-byte TCP options: MSS(4) + SACK_PERMITTED(2) + TS(10) + NOP(1) + WScale(3) = 20 bytes
+	var tcpOpts: Array[U8, 20] = Array.Zero()
+	tcpOpts[0] = TCP_OPT_MSS
+	tcpOpts[1] = 4u8
+	tcpOpts[2] = 0x05u8
+	tcpOpts[3] = 0xB4u8 // 1460
+	tcpOpts[4] = TCP_OPT_SACK_PERMITTED
+	tcpOpts[5] = 2u8
+	tcpOpts[6] = TCP_OPT_TIMESTAMP
+	tcpOpts[7] = 10u8
+	tcpOpts[8] = 0x11u8
+	tcpOpts[9] = 0x22u8
+	tcpOpts[10] = 0x33u8
+	tcpOpts[11] = 0x44u8
+	tcpOpts[12] = 0x55u8
+	tcpOpts[13] = 0x66u8
+	tcpOpts[14] = 0x77u8
+	tcpOpts[15] = 0x88u8
+	tcpOpts[16] = TCP_OPT_NOP
+	tcpOpts[17] = TCP_OPT_WSCALE
+	tcpOpts[18] = 3u8
+	tcpOpts[19] = 7u8
+
+	// 4-byte IPv4 options (NOPs)
+	var ipOpts: Array[U8, 4] = Array.Zero()
+	ipOpts[0] = 1u8
+	ipOpts[1] = 1u8
+	ipOpts[2] = 1u8
+	ipOpts[3] = 0u8
+
+	// Odd-length TCP payload (13 bytes) to test odd checksum handling
+	var payload: Array[U8, 13] = Array.Zero()
+	var k: I64 = 0
+	for k < 13 {
+		payload[k] = (0x41 + k) as U8
+		k += 1
+	}
+
+	let srcIp = MakeIpv4(10u8, 0u8, 0u8, 1u8)
+	let dstIp = MakeIpv4(10u8, 0u8, 0u8, 2u8)
+	let ipHdrLen: I64 = 24
+	let tcpSegLen: I64 = 20 + 20 + 13
+	let ipTotalLen = (ipHdrLen + tcpSegLen) as U16
+
+	let ipHdr = Ipv4Header{
+		version: 4u8
+		ihl: 6u8
+		dscp: 18u8
+		ecn: 1u8
+		totalLen: ipTotalLen
+		identification: 0x4242u16
+		flags: IPV4_FLAG_DF
+		fragOffset: 0u16
+		ttl: 64u8
+		protocol: IP_PROTO_TCP
+		checksum: 0u16
+		srcIp: srcIp
+		dstIp: dstIp
+		headerLen: ipHdrLen
+		optionsOffset: 20
+		optionsLen: 4
+		payloadOffset: ipHdrLen
+		payloadLen: tcpSegLen
+	}
+	let writtenIp = match WriteIpv4Header(ipHdr, ipOpts.AsSlice(), frame.AsSlice()[ethLen..256], true) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	t.Equal(writtenIp, 24)
+
+	let tcpHdr = TcpHeader{
+		srcPort: 54321u16
+		dstPort: 443u16
+		seqNum: 0x10203040u32
+		ackNum: 0x50607080u32
+		dataOffset: 10u8
+		flags: TCP_FLAG_SYN | TCP_FLAG_ACK | TCP_FLAG_ECE | TCP_FLAG_CWR
+		windowSize: 65535u16
+		checksum: 0u16
+		urgentPtr: 0u16
+		headerLen: 40
+		optionsOffset: 20
+		optionsLen: 20
+		payloadOffset: 40
+		payloadLen: 13
+	}
+	let writtenTcp = match WriteTcpPacketIpv4(
+		srcIp,
+		dstIp,
+		tcpHdr,
+		tcpOpts.AsSlice(),
+		payload.AsSlice(),
+		frame.AsSlice()[ethLen + writtenIp..256],
+		true,
+	) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	t.Equal(writtenTcp, tcpSegLen)
+
+	let totalFrameLen = ethLen + writtenIp + writtenTcp
+	let pkt = match ParseEthernetPacket(frame.AsSlice()[0..totalFrameLen]) {
+		.Ok(p) => p
+		.Err(e) => panic e.message
+	}
+	t.Assert(pkt.l3Kind == .Ipv4)
+	t.Assert(pkt.l4Kind == .Tcp)
+	t.Equal(pkt.ipv4.ihl, 6u8)
+	t.Equal(pkt.ipv4.dscp, 18u8)
+	t.Equal(pkt.ipv4.ecn, 1u8)
+	t.Assert(pkt.ipv4.DontFragment())
+	t.Assert(!pkt.ipv4.IsFragmented())
+
+	let l3Slice = match pkt.L3Slice(frame.AsSlice()[0..totalFrameLen]) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	t.Assert(VerifyIpv4HeaderChecksum(l3Slice[0..pkt.ipv4.headerLen]))
+
+	let l4Slice = match pkt.L4Slice(frame.AsSlice()[0..totalFrameLen]) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	t.Assert(VerifyIpv4TcpChecksum(pkt.ipv4.srcIp, pkt.ipv4.dstIp, l4Slice))
+
+	t.Equal(pkt.tcp.srcPort, 54321u16)
+	t.Equal(pkt.tcp.dstPort, 443u16)
+	t.Equal(pkt.tcp.seqNum, 0x10203040u32)
+	t.Equal(pkt.tcp.ackNum, 0x50607080u32)
+	t.Assert(pkt.tcp.IsSyn() && pkt.tcp.IsAck() && pkt.tcp.IsEce() && pkt.tcp.IsCwr())
+	t.Assert(!pkt.tcp.IsFin() && !pkt.tcp.IsRst() && !pkt.tcp.IsPsh() && !pkt.tcp.IsUrg())
+
+	let parsedOptsSlice = match TcpOptionsSlice(l4Slice, pkt.tcp) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	let opts = match ParseTcpOptions(parsedOptsSlice) {
+		.Ok(o) => o
+		.Err(e) => panic e.message
+	}
+	t.Assert(opts.hasMss)
+	t.Equal(opts.mss, 1460u16)
+	t.Assert(opts.sackPermitted)
+	t.Assert(opts.hasTimestamp)
+	t.Equal(opts.tsVal, 0x11223344u32)
+	t.Equal(opts.tsEcr, 0x55667788u32)
+	t.Assert(opts.hasWindowScale)
+	t.Equal(opts.windowScale, 7u8)
+
+	let parsedPayload = match pkt.PayloadSlice(frame.AsSlice()[0..totalFrameLen]) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	t.Equal(parsedPayload.Len(), 13)
+	t.Equal(parsedPayload[0], 0x41u8)
+	t.Equal(parsedPayload[12], 0x4Du8)
+
+	// Flow 5-tuple & symmetric hash check
+	t.Assert(pkt.hasFlow)
+	t.Assert(!pkt.flow.isIpv6)
+	t.Equal(pkt.flow.protocol, IP_PROTO_TCP)
+	t.Equal(pkt.flow.srcPort, 54321u16)
+	t.Equal(pkt.flow.dstPort, 443u16)
+	t.Assert(pkt.FlowHash() != 0u64)
+	t.Equal(pkt.flow.SymmetricHash(), pkt.flow.Reverse().SymmetricHash())
+	t.Assert(pkt.flow != pkt.flow.Reverse())
+}
+
+@Test
+fun TestIpv4UdpIcmpAndEthernetPadding(t: ^testing.Test) {
+	// Ethernet frame with 60-byte wire padding around 14 + 20 + 8 + 5 = 47 byte UDP packet
+	let frame: Array[U8, 60] = Array.Zero()
+	let eth = EthernetHeader{
+		dstMac: MakeMac(0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8)
+		srcMac: MakeMac(0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8)
+		vlanCount: 0u8
+		outerVlan: VlanTag.Zero()
+		innerVlan: VlanTag.Zero()
+		etherType: ETHER_TYPE_IPV4
+		headerLen: 14
+	}
+	let ethLen = match WriteEthernetHeader(eth, frame.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	let srcIp = MakeIpv4(192u8, 168u8, 10u8, 5u8)
+	let dstIp = MakeIpv4(192u8, 168u8, 10u8, 6u8)
+	var payload: Array[U8, 5] = Array.Zero()
+	payload[0] = b'h'
+	payload[1] = b'e'
+	payload[2] = b'l'
+	payload[3] = b'l'
+	payload[4] = b'o'
+
+	let emptyOpts: Array[U8, 0] = Array.Zero()
+	var ipHdr = Ipv4Header.Zero()
+	ipHdr.totalLen = (20 + 8 + 5) as U16
+	ipHdr.ttl = 64u8
+	ipHdr.protocol = IP_PROTO_UDP
+	ipHdr.srcIp = srcIp
+	ipHdr.dstIp = dstIp
+	let ipLen = match WriteIpv4Header(ipHdr, emptyOpts.AsSlice(), frame.AsSlice()[ethLen..60], true) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	let udpLen = match WriteUdpPacketIpv4(srcIp, dstIp, 1234u16, 53u16, payload.AsSlice(), frame.AsSlice()[ethLen + ipLen..60], true) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	t.Equal(udpLen, 13)
+
+	// Parse full 60-byte padded frame -> trailing 13 zero bytes must be ignored!
+	let pkt = match ParseEthernetPacket(frame.AsSlice()) {
+		.Ok(p) => p
+		.Err(e) => panic e.message
+	}
+	t.Assert(pkt.l3Kind == .Ipv4)
+	t.Assert(pkt.l4Kind == .Udp)
+	t.Equal(pkt.l3Len, 33)
+	t.Equal(pkt.l4Len, 13)
+	t.Equal(pkt.payloadLen, 5)
+	let l4 = match pkt.L4Slice(frame.AsSlice()) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	t.Assert(VerifyIpv4UdpChecksum(srcIp, dstIp, l4))
+
+	// IPv4 UDP checksum == 0 (omitted) is allowed per RFC 768
+	_ = match WriteUdpPacketIpv4(srcIp, dstIp, 1234u16, 53u16, payload.AsSlice(), frame.AsSlice()[ethLen + ipLen..60], false) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	t.Assert(VerifyIpv4UdpChecksum(srcIp, dstIp, frame.AsSlice()[ethLen + ipLen..ethLen + ipLen + 13]))
+
+	// ICMPv4 Echo Request round-trip via ParseIpPacket
+	let ipIcmp: Array[U8, 40] = Array.Zero()
+	ipHdr.totalLen = 33u16
+	ipHdr.protocol = IP_PROTO_ICMP
+	_ = match WriteIpv4Header(ipHdr, emptyOpts.AsSlice(), ipIcmp.AsSlice(), true) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	let icmpHdr = Icmpv4Header.Echo(ICMP_TYPE_ECHO_REQUEST, 0x1234u16, 0x0007u16)
+	let icmpLen = match WriteIcmpv4Packet(icmpHdr, payload.AsSlice(), ipIcmp.AsSlice()[20..40], true) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	t.Equal(icmpLen, 13)
+	let parsedIcmp = match ParseIpPacket(ipIcmp.AsSlice()[0..33]) {
+		.Ok(p) => p
+		.Err(e) => panic e.message
+	}
+	t.Assert(parsedIcmp.l3Kind == .Ipv4)
+	t.Assert(parsedIcmp.l4Kind == .Icmpv4)
+	t.Equal(parsedIcmp.icmpv4.icmpType, ICMP_TYPE_ECHO_REQUEST)
+	t.Equal(parsedIcmp.icmpv4.EchoId(), 0x1234u16)
+	t.Equal(parsedIcmp.icmpv4.EchoSeq(), 0x0007u16)
+	t.Assert(VerifyIcmpv4Checksum(ipIcmp.AsSlice()[20..33]))
+}
+
+@Test
+fun TestIpv6ExtHeadersTcpUdpIcmpv6RoundTrip(t: ^testing.Test) {
+	let srcIp = MakeIpv6(0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16)
+	let dstIp = MakeIpv6(0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 2u16)
+
+	// Build IPv6 + HopByHop(8B) + DstOpts(16B) + TCP(20B) + Payload(9B) = 93B
+	var buf: Array[U8, 128] = Array.Zero()
+	let extLen: I64 = 8 + 16
+	var payload: Array[U8, 9] = Array.Zero()
+	var i: I64 = 0
+	for i < 9 {
+		payload[i] = (0x61 + i) as U8
+		i += 1
+	}
+	let tcpLen: I64 = 20 + 9
+	let ip6 = Ipv6Header{
+		version: 6u8
+		trafficClass: 0x2Au8
+		flowLabel: 0xABCDEu32
+		payloadLen: (extLen + tcpLen) as U16
+		nextHeader: IP_PROTO_HOPOPT
+		hopLimit: 64u8
+		srcIp: srcIp
+		dstIp: dstIp
+	}
+	let hLen = match WriteIpv6Header(ip6, buf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	t.Equal(hLen, 40)
+
+	// Hop-by-Hop (8B): next=DSTOPTS(60), hdrExtLen=0 -> 8B
+	buf[40] = IP_PROTO_DSTOPTS
+	buf[41] = 0u8
+	// DstOpts (16B): next=TCP(6), hdrExtLen=1 -> 16B
+	buf[48] = IP_PROTO_TCP
+	buf[49] = 1u8
+
+	let tcpHdr = TcpHeader{
+		srcPort: 44321u16
+		dstPort: 8080u16
+		seqNum: 100u32
+		ackNum: 200u32
+		dataOffset: 5u8
+		flags: TCP_FLAG_PSH | TCP_FLAG_ACK
+		windowSize: 32768u16
+		checksum: 0u16
+		urgentPtr: 0u16
+		headerLen: 20
+		optionsOffset: 20
+		optionsLen: 0
+		payloadOffset: 20
+		payloadLen: 9
+	}
+	let emptyOpts: Array[U8, 0] = Array.Zero()
+	let wTcp = match WriteTcpPacketIpv6(srcIp, dstIp, tcpHdr, emptyOpts.AsSlice(), payload.AsSlice(), buf.AsSlice()[64..128], true) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	t.Equal(wTcp, tcpLen)
+
+	let pkt = match ParseIpPacket(buf.AsSlice()[0..40 + extLen + tcpLen]) {
+		.Ok(p) => p
+		.Err(e) => panic e.message
+	}
+	t.Assert(pkt.l3Kind == .Ipv6)
+	t.Assert(pkt.l4Kind == .Tcp)
+	t.Equal(pkt.ipv6.trafficClass, 0x2Au8)
+	t.Equal(pkt.ipv6.flowLabel, 0xABCDEu32)
+	t.Equal(pkt.ipv6Ext.extHeaderCount, 2u8)
+	t.Equal(pkt.ipv6Ext.upperProtocol, IP_PROTO_TCP)
+	t.Equal(pkt.ipv6Ext.upperOffset, 64)
+	t.Assert(Ipv6Eq(pkt.ipv6.srcIp, srcIp))
+	t.Assert(Ipv6Eq(pkt.ipv6.dstIp, dstIp))
+	t.Assert(pkt.hasFlow && pkt.flow.isIpv6)
+	t.Equal(pkt.flow.srcPort, 44321u16)
+	t.Equal(pkt.flow.dstPort, 8080u16)
+	t.Equal(pkt.flow.SymmetricHash(), pkt.flow.Reverse().SymmetricHash())
+	t.Assert(VerifyIpv6TcpChecksum(srcIp, dstIp, buf.AsSlice()[64..64 + tcpLen]))
+
+	// IPv6 UDP checksum mandatory (0 rejected per RFC 8200)
+	var udpBuf: Array[U8, 64] = Array.Zero()
+	let uLen = match WriteUdpPacketIpv6(srcIp, dstIp, 5353u16, 5353u16, payload.AsSlice(), udpBuf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	t.Equal(uLen, 17)
+	t.Assert(VerifyIpv6UdpChecksum(srcIp, dstIp, udpBuf.AsSlice()[0..uLen]))
+	udpBuf[6] = 0u8
+	udpBuf[7] = 0u8
+	t.Assert(!VerifyIpv6UdpChecksum(srcIp, dstIp, udpBuf.AsSlice()[0..uLen]))
+
+	// ICMPv6 Echo Request round-trip + checksum verify
+	let icmp6Pkt: Array[U8, 80] = Array.Zero()
+	var ip6Icmp = ip6
+	ip6Icmp.nextHeader = IP_PROTO_ICMPV6
+	ip6Icmp.payloadLen = 17u16
+	_ = match WriteIpv6Header(ip6Icmp, icmp6Pkt.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	let ic6 = Icmpv6Header.Echo(ICMPV6_TYPE_ECHO_REQUEST, 0xBEEFu16, 0x0001u16)
+	let ic6Len = match WriteIcmpv6Packet(srcIp, dstIp, ic6, payload.AsSlice(), icmp6Pkt.AsSlice()[40..80], true) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	t.Equal(ic6Len, 17)
+	let pIc6 = match ParseIpPacket(icmp6Pkt.AsSlice()[0..57]) {
+		.Ok(p) => p
+		.Err(e) => panic e.message
+	}
+	t.Assert(pIc6.l4Kind == .Icmpv6)
+	t.Equal(pIc6.icmpv6.EchoId(), 0xBEEFu16)
+	t.Equal(pIc6.icmpv6.EchoSeq(), 0x0001u16)
+	t.Assert(VerifyIcmpv6Checksum(srcIp, dstIp, icmp6Pkt.AsSlice()[40..57]))
+}
+
+@Test
+fun TestAdversarialTruncatedAndMalformedHeaders(t: ^testing.Test) {
+	// Adversarial lengths: 0, 1, 7, 8, 13, 14, 15, 16, 17, 19, 20, 27, 28, 39, 40
+	let buf = MakeZeroList(40)
+	let lengths: Array[I64, 15] = [0, 1, 7, 8, 13, 14, 15, 16, 17, 19, 20, 27, 28, 39, 40]
+
+	var idx: I64 = 0
+	for idx < 15 {
+		let l = lengths[idx]
+		let s = buf.AsSlice()[0..l]
+		if l < 14 {
+			t.Assert(IsErrKind(ParseEthernetHeader(s), .TruncatedHeader))
+			t.Assert(IsErrKind(ParseEthernetPacket(s), .TruncatedHeader))
+		}
+		if l < 28 {
+			t.Assert(IsErrKind(ParseArpPacket(s), .TruncatedHeader))
+		}
+		if l < 20 {
+			t.Assert(IsErrKind(ParseIpv4Header(s), .TruncatedHeader))
+			t.Assert(IsErrKind(ParseTcpHeader(s), .TruncatedHeader))
+		}
+		if l < 40 {
+			t.Assert(IsErrKind(ParseIpv6Header(s), .TruncatedHeader))
+		}
+		if l < 8 {
+			t.Assert(IsErrKind(ParseUdpHeader(s), .TruncatedHeader))
+			t.Assert(IsErrKind(ParseIcmpv4Header(s), .TruncatedHeader))
+			t.Assert(IsErrKind(ParseIcmpv6Header(s), .TruncatedHeader))
+		}
+		idx += 1
+	}
+
+	// Truncated VLAN frames (14, 15, 16, 17 bytes with EtherType 0x8100)
+	var truncVlan: Array[U8, 17] = Array.Zero()
+	truncVlan[12] = 0x81u8
+	truncVlan[13] = 0x00u8
+	t.Assert(IsErrKind(ParseEthernetHeader(truncVlan.AsSlice()[0..14]), .TruncatedHeader))
+	t.Assert(IsErrKind(ParseEthernetHeader(truncVlan.AsSlice()[0..15]), .TruncatedHeader))
+	t.Assert(IsErrKind(ParseEthernetHeader(truncVlan.AsSlice()[0..16]), .TruncatedHeader))
+	t.Assert(IsErrKind(ParseEthernetHeader(truncVlan.AsSlice()[0..17]), .TruncatedHeader))
+
+	// Bad IPv4: version != 4, IHL < 5, totalLen < ihl*4, totalLen > buf.Len(), buf.Len() < ihl*4
+	var badIp: Array[U8, 24] = Array.Zero()
+	badIp[0] = 0x65u8 // version 6 in IPv4 parser
+	t.Assert(IsErrKind(ParseIpv4Header(badIp.AsSlice()), .InvalidVersion))
+
+	badIp[0] = 0x44u8 // IHL = 4 (< 5)
+	badIp[2] = 0x00u8
+	badIp[3] = 0x18u8
+	t.Assert(IsErrKind(ParseIpv4Header(badIp.AsSlice()), .InvalidHeaderLength))
+
+	badIp[0] = 0x40u8 // IHL = 0 (< 5)
+	t.Assert(IsErrKind(ParseIpv4Header(badIp.AsSlice()), .InvalidHeaderLength))
+
+	badIp[0] = 0x46u8 // IHL = 6 (24B), totalLen = 20 (< 24)
+	badIp[2] = 0x00u8
+	badIp[3] = 0x14u8
+	t.Assert(IsErrKind(ParseIpv4Header(badIp.AsSlice()), .InvalidTotalLength))
+
+	badIp[0] = 0x45u8 // IHL = 5 (20B), totalLen = 100 (> 24B buf)
+	badIp[2] = 0x00u8
+	badIp[3] = 0x64u8
+	t.Assert(IsErrKind(ParseIpv4Header(badIp.AsSlice()), .InvalidTotalLength))
+
+	badIp[0] = 0x47u8 // IHL = 7 (28B > 24B buf)
+	badIp[2] = 0x00u8
+	badIp[3] = 0x1Cu8
+	t.Assert(IsErrKind(ParseIpv4Header(badIp.AsSlice()), .TruncatedHeader))
+
+	// Bad UDP: length < 8 and length > remaining
+	var badUdp: Array[U8, 12] = Array.Zero()
+	badUdp[4] = 0x00u8
+	badUdp[5] = 0x07u8
+	t.Assert(IsErrKind(ParseUdpHeader(badUdp.AsSlice()), .InvalidTotalLength))
+	badUdp[5] = 0x10u8 // 16 > 12
+	t.Assert(IsErrKind(ParseUdpHeader(badUdp.AsSlice()), .InvalidTotalLength))
+
+	// Bad TCP: dataOffset < 5 and dataOffset*4 > buf.Len()
+	var badTcp: Array[U8, 24] = Array.Zero()
+	badTcp[12] = 0x40u8 // dataOffset = 4
+	t.Assert(IsErrKind(ParseTcpHeader(badTcp.AsSlice()), .InvalidHeaderLength))
+	badTcp[12] = 0x00u8 // dataOffset = 0
+	t.Assert(IsErrKind(ParseTcpHeader(badTcp.AsSlice()), .InvalidHeaderLength))
+	badTcp[12] = 0x70u8 // dataOffset = 7 (28B > 24B buf)
+	t.Assert(IsErrKind(ParseTcpHeader(badTcp.AsSlice()), .TruncatedHeader))
+
+	// Zero-length TCP option infinite-loop trap: kind=2 (MSS), len=0
+	var zeroOpt: Array[U8, 8] = Array.Zero()
+	zeroOpt[0] = TCP_OPT_MSS
+	zeroOpt[1] = 0u8
+	t.Assert(IsErrKind(ParseTcpOptions(zeroOpt.AsSlice()), .MalformedOption))
+
+	// len=1 TCP option trap
+	zeroOpt[1] = 1u8
+	t.Assert(IsErrKind(ParseTcpOptions(zeroOpt.AsSlice()), .MalformedOption))
+
+	// Option length overflowing slice
+	zeroOpt[0] = TCP_OPT_TIMESTAMP
+	zeroOpt[1] = 10u8
+	t.Assert(IsErrKind(ParseTcpOptions(zeroOpt.AsSlice()), .MalformedOption))
+
+	// Oversized TCP options slice (> 40 bytes)
+	let overOpts = MakeZeroList(44)
+	t.Assert(IsErrKind(ParseTcpOptions(overOpts.AsSlice()), .MalformedOption))
+
+	// ParseIpPacket with empty slice or bad version
+	t.Assert(IsErrKind(ParseIpPacket(buf.AsSlice()[0..0]), .TruncatedHeader))
+	var badVer: Array[U8, 20] = Array.Zero()
+	badVer[0] = 0x55u8
+	t.Assert(IsErrKind(ParseIpPacket(badVer.AsSlice()), .InvalidVersion))
+}
+
+@Test
+fun TestIpv6ExtHeaderDepthCapDoS(t: ^testing.Test) {
+	// Build a 32-deep chain of 8-byte IPv6 Hop-by-Hop / DstOpts extension headers -> must return TooManyExtHeaders!
+	let chainDepth: I64 = 32
+	let totalPayload = chainDepth * 8 + 8 // + 8B UDP
+	let pktList = MakeZeroList(40 + totalPayload)
+	let buf = pktList.AsSlice()
+
+	let ip6 = Ipv6Header{
+		version: 6u8
+		trafficClass: 0u8
+		flowLabel: 0u32
+		payloadLen: totalPayload as U16
+		nextHeader: IP_PROTO_HOPOPT
+		hopLimit: 64u8
+		srcIp: Array.Zero()
+		dstIp: Array.Zero()
+	}
+	_ = match WriteIpv6Header(ip6, buf) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	var i: I64 = 0
+	for i < chainDepth {
+		let off = 40 + i * 8
+		buf[off] = if i + 1 < chainDepth {
+			IP_PROTO_DSTOPTS
+		} else {
+			IP_PROTO_UDP
+		}
+		buf[off + 1] = 0u8 // (0 + 1) * 8 = 8 bytes
+		i += 1
+	}
+	t.Assert(IsErrKind(ParseIpPacket(buf), .TooManyExtHeaders))
+
+	// Exactly MAX_IPV6_EXT_HEADERS (16) extension headers must succeed cleanly
+	let okDepth: I64 = MAX_IPV6_EXT_HEADERS
+	let okPayload = okDepth * 8 + 8
+	let okList = MakeZeroList(40 + okPayload)
+	let okBuf = okList.AsSlice()
+	var okIp6 = ip6
+	okIp6.payloadLen = okPayload as U16
+	_ = match WriteIpv6Header(okIp6, okBuf) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	var j: I64 = 0
+	for j < okDepth {
+		let off = 40 + j * 8
+		okBuf[off] = if j + 1 < okDepth {
+			IP_PROTO_DSTOPTS
+		} else {
+			IP_PROTO_UDP
+		}
+		okBuf[off + 1] = 0u8
+		j += 1
+	}
+	// Valid 8-byte UDP header at end
+	let udpOff = 40 + okDepth * 8
+	okBuf[udpOff + 4] = 0u8
+	okBuf[udpOff + 5] = 8u8
+
+	let okParsed = match ParseIpPacket(okBuf) {
+		.Ok(p) => p
+		.Err(e) => panic e.message
+	}
+	t.Equal(okParsed.ipv6Ext.extHeaderCount, 16u8)
+	t.Assert(okParsed.l4Kind == .Udp)
+
+	// 17 extension headers must fail with TooManyExtHeaders
+	let failDepth: I64 = MAX_IPV6_EXT_HEADERS + 1
+	let failPayload = failDepth * 8 + 8
+	let failList = MakeZeroList(40 + failPayload)
+	let failBuf = failList.AsSlice()
+	var failIp6 = ip6
+	failIp6.payloadLen = failPayload as U16
+	_ = match WriteIpv6Header(failIp6, failBuf) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	var k: I64 = 0
+	for k < failDepth {
+		let off = 40 + k * 8
+		failBuf[off] = if k + 1 < failDepth {
+			IP_PROTO_DSTOPTS
+		} else {
+			IP_PROTO_UDP
+		}
+		failBuf[off + 1] = 0u8
+		k += 1
+	}
+	t.Assert(IsErrKind(ParseIpPacket(failBuf), .TooManyExtHeaders))
+}
+
+@Test
+fun TestFragmentationAhNoNextUdpZeroCsumAndWriterErrors(t: ^testing.Test) {
+	// 1) IPv4 non-initial fragment must not fail trying to parse L4 TCP header
+	let frag4: Array[U8, 28] = Array.Zero()
+	let emptyOpts: Array[U8, 0] = Array.Zero()
+	var ip4 = Ipv4Header.Zero()
+	ip4.totalLen = 28u16
+	ip4.flags = IPV4_FLAG_MF
+	ip4.fragOffset = 185u16 // non-initial fragment
+	ip4.ttl = 64u8
+	ip4.protocol = IP_PROTO_TCP
+	ip4.srcIp = MakeIpv4(10u8, 0u8, 0u8, 1u8)
+	ip4.dstIp = MakeIpv4(10u8, 0u8, 0u8, 2u8)
+	_ = match WriteIpv4Header(ip4, emptyOpts.AsSlice(), frag4.AsSlice(), true) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	let pFrag4 = match ParseIpPacket(frag4.AsSlice()) {
+		.Ok(p) => p
+		.Err(e) => panic e.message
+	}
+	t.Assert(pFrag4.l3Kind == .Ipv4)
+	t.Assert(pFrag4.ipv4.MoreFragments() && pFrag4.ipv4.IsFragmented())
+	t.Assert(pFrag4.l4Kind == .None)
+	t.Equal(pFrag4.payloadLen, 8)
+
+	// 2) IPv6 AH (12B) + Fragment (non-initial, 8B) + 4B payload
+	var frag6: Array[U8, 64] = Array.Zero()
+	let src6 = MakeIpv6(0xFE80u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16)
+	let dst6 = MakeIpv6(0xFE80u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 2u16)
+	let ip6 = Ipv6Header{
+		version: 6u8
+		trafficClass: 0u8
+		flowLabel: 0u32
+		payloadLen: 24u16 // 12B AH + 8B Frag + 4B data
+		nextHeader: IP_PROTO_AH
+		hopLimit: 255u8
+		srcIp: src6
+		dstIp: dst6
+	}
+	_ = match WriteIpv6Header(ip6, frag6.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	// AH header: next=FRAGMENT(44), len=1 => (1 + 2) * 4 = 12 bytes
+	frag6[40] = IP_PROTO_FRAGMENT
+	frag6[41] = 1u8
+	// Fragment header at offset 52: next=TCP(6), fragOffset=10 (10<<3 | 1 = 0x0051), id=0x11223344
+	frag6[52] = IP_PROTO_TCP
+	frag6[54] = 0x00u8
+	frag6[55] = 0x51u8
+	frag6[56] = 0x11u8
+	frag6[57] = 0x22u8
+	frag6[58] = 0x33u8
+	frag6[59] = 0x44u8
+
+	let pFrag6 = match ParseIpPacket(frag6.AsSlice()[0..64]) {
+		.Ok(p) => p
+		.Err(e) => panic e.message
+	}
+	t.Assert(pFrag6.l3Kind == .Ipv6)
+	t.Equal(pFrag6.ipv6Ext.extHeaderCount, 2u8)
+	t.Assert(pFrag6.ipv6Ext.isFragment)
+	t.Equal(pFrag6.ipv6Ext.fragOffset, 10u16)
+	t.Assert(pFrag6.ipv6Ext.fragMore)
+	t.Equal(pFrag6.ipv6Ext.fragId, 0x11223344u32)
+	t.Assert(pFrag6.l4Kind == .None)
+	t.Equal(pFrag6.payloadLen, 4)
+
+	// 3) IPv6 NoNextHeader (59)
+	let noNext: Array[U8, 40] = Array.Zero()
+	var ip6None = ip6
+	ip6None.payloadLen = 0u16
+	ip6None.nextHeader = IP_PROTO_NONE
+	_ = match WriteIpv6Header(ip6None, noNext.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	let pNone = match ParseIpPacket(noNext.AsSlice()) {
+		.Ok(p) => p
+		.Err(e) => panic e.message
+	}
+	t.Assert(pNone.l3Kind == .Ipv6 && pNone.l4Kind == .None)
+
+	// 4) UDP 0x0000 -> 0xFFFF conversion per RFC 768 / RFC 8200
+	// Choose UDP fields whose ones-complement sum with pseudo-header equals 0xFFFF so ~sum == 0x0000 -> 0xFFFF!
+	let zeroSrc4 = MakeIpv4(0u8, 0u8, 0u8, 0u8)
+	let zeroDst4 = MakeIpv4(0u8, 0u8, 0u8, 0u8)
+	// Pseudo sum = proto(17) + len(10) = 27. UDP hdr sum (with csum=0) = srcPort + dstPort + len(10).
+	// Total without payload = 37 + srcPort + dstPort. Set srcPort = 0, dstPort = 0xFFFF - 37 = 0xFFDA, payload = [0, 0].
+	let zUdp: Array[U8, 10] = Array.Zero()
+	let zPay: Array[U8, 2] = Array.Zero()
+	_ = match WriteUdpPacketIpv4(zeroSrc4, zeroDst4, 0u16, 0xFFDAu16, zPay.AsSlice(), zUdp.AsSlice(), true) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	let parsedZUdp = match ParseUdpHeader(zUdp.AsSlice()) {
+		.Ok(u) => u
+		.Err(e) => panic e.message
+	}
+	t.Equal(parsedZUdp.checksum, 0xFFFFu16)
+	t.Assert(VerifyIpv4UdpChecksum(zeroSrc4, zeroDst4, zUdp.AsSlice()))
+
+	// Same 0x0000 -> 0xFFFF rule for IPv6 UDP!
+	let zeroSrc6: Array[U8, 16] = Array.Zero()
+	let zeroDst6: Array[U8, 16] = Array.Zero()
+	_ = match WriteUdpPacketIpv6(zeroSrc6, zeroDst6, 0u16, 0xFFDAu16, zPay.AsSlice(), zUdp.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	let parsedZUdp6 = match ParseUdpHeader(zUdp.AsSlice()) {
+		.Ok(u) => u
+		.Err(e) => panic e.message
+	}
+	t.Equal(parsedZUdp6.checksum, 0xFFFFu16)
+	t.Assert(VerifyIpv6UdpChecksum(zeroSrc6, zeroDst6, zUdp.AsSlice()))
+
+	// 5) Overflow-safe HasBytes edge cases
+	t.Assert(!HasBytes(10, 9223372036854775807, 1))
+	t.Assert(!HasBytes(10, -1, 1))
+	t.Assert(!HasBytes(10, 5, -1))
+	t.Assert(!HasBytes(10, 11, 0))
+	t.Assert(HasBytes(10, 10, 0))
+	t.Assert(HasBytes(10, 4, 6))
+	t.Assert(!HasBytes(10, 4, 7))
+
+	// 6) Writer validation & small-buffer rejections
+	let tiny: Array[U8, 4] = Array.Zero()
+	t.Assert(IsErrKind(WriteEthernetHeader(EthernetHeader.Zero(), tiny.AsSlice()), .BufferTooSmall))
+	t.Assert(IsErrKind(WriteArpPacket(ArpPacket.Zero(), tiny.AsSlice()), .BufferTooSmall))
+	t.Assert(IsErrKind(WriteIpv4Header(ip4, emptyOpts.AsSlice(), tiny.AsSlice(), true), .BufferTooSmall))
+	t.Assert(IsErrKind(WriteIpv6Header(ip6, tiny.AsSlice()), .BufferTooSmall))
+	t.Assert(IsErrKind(WriteUdpHeader(UdpHeader.Zero(), tiny.AsSlice()), .BufferTooSmall))
+	t.Assert(IsErrKind(WriteTcpHeader(TcpHeader.Zero(), emptyOpts.AsSlice(), tiny.AsSlice()), .BufferTooSmall))
+	t.Assert(IsErrKind(WriteIcmpv4Packet(Icmpv4Header.Zero(), emptyOpts.AsSlice(), tiny.AsSlice(), true), .BufferTooSmall))
+	t.Assert(IsErrKind(
+		WriteIcmpv6Packet(zeroSrc6, zeroDst6, Icmpv6Header.Zero(), emptyOpts.AsSlice(), tiny.AsSlice(), true),
+		.BufferTooSmall,
+	))
+
+	// Bad IPv4 options alignment (3 bytes) and IPv6 flowLabel > 20 bits
+	let badOpt3: Array[U8, 3] = Array.Zero()
+	let okDst: Array[U8, 64] = Array.Zero()
+	t.Assert(IsErrKind(WriteIpv4Header(ip4, badOpt3.AsSlice(), okDst.AsSlice(), true), .InvalidHeaderLength))
+	t.Assert(IsErrKind(WriteTcpHeader(TcpHeader.Zero(), badOpt3.AsSlice(), okDst.AsSlice()), .InvalidHeaderLength))
+	var badIp6 = ip6
+	badIp6.flowLabel = 0x100000u32
+	t.Assert(IsErrKind(WriteIpv6Header(badIp6, okDst.AsSlice()), .MalformedOption))
+
+	// Unknown EtherType cleanly returns L3Kind.Unknown
+	var unkEth: Array[U8, 20] = Array.Zero()
+	unkEth[12] = 0x88u8
+	unkEth[13] = 0xCCu8 // LLDP
+	let pUnk = match ParseEthernetPacket(unkEth.AsSlice()) {
+		.Ok(p) => p
+		.Err(e) => panic e.message
+	}
+	t.Assert(pUnk.l3Kind == .Unknown && pUnk.l4Kind == .None)
+	t.Equal(pUnk.payloadLen, 6)
+}

@@ -1,0 +1,411 @@
+//! Ethernet II, IEEE 802.1Q / 802.1ad (QinQ) VLAN tags, and ARP (IPv4-over-Ethernet)
+//! zero-allocation wire parsers and writers.
+@file:NoGC
+
+/// Base Ethernet II header length without VLAN tags (6B dst + 6B src + 2B EtherType).
+pub const ETH_HEADER_LEN: I64 = 14
+
+/// Size of a single IEEE 802.1Q / 802.1ad VLAN tag in bytes.
+pub const VLAN_TAG_LEN: I64 = 4
+
+/// Maximum number of stacked VLAN tags supported (single 802.1Q or double QinQ).
+pub const MAX_VLAN_TAGS: I64 = 2
+
+/// EtherType for IPv4 (`0x0800`).
+pub const ETHER_TYPE_IPV4: U16 = 0x0800u16
+
+/// EtherType for ARP (`0x0806`).
+pub const ETHER_TYPE_ARP: U16 = 0x0806u16
+
+/// EtherType for IEEE 802.1Q VLAN tag (`0x8100`).
+pub const ETHER_TYPE_VLAN: U16 = 0x8100u16
+
+/// EtherType for IEEE 802.1ad QinQ service VLAN tag (`0x88A8`).
+pub const ETHER_TYPE_QINQ: U16 = 0x88A8u16
+
+/// EtherType for IPv6 (`0x86DD`).
+pub const ETHER_TYPE_IPV6: U16 = 0x86DDu16
+
+/// Fixed byte length of an IPv4-over-Ethernet ARP packet.
+pub const ARP_PACKET_LEN: I64 = 28
+
+/// ARP hardware type for Ethernet (1).
+pub const ARP_HTYPE_ETHERNET: U16 = 1u16
+
+/// ARP protocol type for IPv4 (`0x0800`).
+pub const ARP_PTYPE_IPV4: U16 = 0x0800u16
+
+/// ARP hardware address length for Ethernet MAC (6).
+pub const ARP_HLEN_ETHERNET: U8 = 6u8
+
+/// ARP protocol address length for IPv4 (4).
+pub const ARP_PLEN_IPV4: U8 = 4u8
+
+/// ARP operation code for Request (1).
+pub const ARP_OP_REQUEST: U16 = 1u16
+
+/// ARP operation code for Reply (2).
+pub const ARP_OP_REPLY: U16 = 2u16
+
+/// Parsed IEEE 802.1Q / 802.1ad VLAN tag.
+pub struct VlanTag {
+	pub tpid: U16
+	pub pcp: U8
+	pub dei: Bool
+	pub vid: U16
+}
+
+def VlanTag {
+	/// Returns a zero-initialized `VlanTag`.
+	@Inline
+	pub fun Zero() -> VlanTag {
+		VlanTag{
+			tpid: 0u16
+			pcp: 0u8
+			dei: false
+			vid: 0u16
+		}
+	}
+
+	/// Decodes a `VlanTag` from its TPID and 16-bit Tag Control Information (TCI).
+	pub fun FromTci(tpid: U16, tci: U16) -> VlanTag {
+		let pcp = ((tci >> 13u16) & 0x07u16) as U8
+		let dei = ((tci >> 12u16) & 0x01u16) != 0u16
+		let vid = tci & 0x0FFFu16
+		VlanTag{
+			tpid: tpid
+			pcp: pcp
+			dei: dei
+			vid: vid
+		}
+	}
+
+	/// Encodes PCP, DEI, and VID into the 16-bit TCI field.
+	pub fun Tci(self) -> U16 {
+		let deiBit = if self.dei { 1u16 } else { 0u16 }
+		(((self.pcp as U16) & 0x07u16) << 13u16) | (deiBit << 12u16) | (self.vid & 0x0FFFu16)
+	}
+}
+
+/// Parsed Ethernet II header with optional 802.1Q / QinQ double-VLAN tags.
+pub struct EthernetHeader {
+	pub dstMac: Array[U8, 6]
+	pub srcMac: Array[U8, 6]
+	pub vlanCount: U8
+	pub outerVlan: VlanTag
+	pub innerVlan: VlanTag
+	pub etherType: U16
+	pub headerLen: I64
+}
+
+def EthernetHeader {
+	/// Returns a zero-initialized `EthernetHeader`.
+	@Inline
+	pub fun Zero() -> EthernetHeader {
+		EthernetHeader{
+			dstMac: Array.Zero()
+			srcMac: Array.Zero()
+			vlanCount: 0u8
+			outerVlan: VlanTag.Zero()
+			innerVlan: VlanTag.Zero()
+			etherType: 0u16
+			headerLen: 0
+		}
+	}
+}
+
+@Inline
+fun IsVlanEtherType(et: U16) -> Bool {
+	et == ETHER_TYPE_VLAN || et == ETHER_TYPE_QINQ
+}
+
+/// Parses an Ethernet II header (14B) plus up to two stacked 802.1Q/QinQ VLAN tags (18B/22B).
+pub fun ParseEthernetHeader(buf: Slice[U8]) -> EthernetHeader ! PktError {
+	let n = buf.Len()
+	if !HasBytes(n, 0, ETH_HEADER_LEN) {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated Ethernet II header"))
+	}
+	let et0 = GetU16Be(buf, 12)
+	var dstMac: Array[U8, 6] = Array.Zero()
+	var srcMac: Array[U8, 6] = Array.Zero()
+	dstMac[0] = buf[0]
+	dstMac[1] = buf[1]
+	dstMac[2] = buf[2]
+	dstMac[3] = buf[3]
+	dstMac[4] = buf[4]
+	dstMac[5] = buf[5]
+	srcMac[0] = buf[6]
+	srcMac[1] = buf[7]
+	srcMac[2] = buf[8]
+	srcMac[3] = buf[9]
+	srcMac[4] = buf[10]
+	srcMac[5] = buf[11]
+
+	if !IsVlanEtherType(et0) {
+		return .Ok(EthernetHeader{
+			dstMac: dstMac
+			srcMac: srcMac
+			vlanCount: 0u8
+			outerVlan: VlanTag.Zero()
+			innerVlan: VlanTag.Zero()
+			etherType: et0
+			headerLen: ETH_HEADER_LEN
+		})
+	}
+
+	var etherType = et0
+	var off: I64 = ETH_HEADER_LEN
+	var vlanCount: U8 = 0u8
+	var outerVlan = VlanTag.Zero()
+	var innerVlan = VlanTag.Zero()
+
+	for IsVlanEtherType(etherType) {
+		if vlanCount as I64 >= MAX_VLAN_TAGS {
+			return .Err(NewPktError(.TooManyVlanTags, "net-pkt: more than 2 stacked VLAN tags"))
+		}
+		if !HasBytes(n, off, VLAN_TAG_LEN) {
+			return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated 802.1Q/QinQ VLAN tag"))
+		}
+		let tci = GetU16Be(buf, off)
+		let nextType = GetU16Be(buf, off + 2)
+		let tag = VlanTag.FromTci(etherType, tci)
+		if vlanCount == 0u8 {
+			outerVlan = tag
+		} else {
+			innerVlan = tag
+		}
+		vlanCount += 1u8
+		etherType = nextType
+		off += VLAN_TAG_LEN
+	}
+
+	.Ok(EthernetHeader{
+		dstMac: dstMac
+		srcMac: srcMac
+		vlanCount: vlanCount
+		outerVlan: outerVlan
+		innerVlan: innerVlan
+		etherType: etherType
+		headerLen: off
+	})
+}
+
+/// Writes an Ethernet II header (and optional 1 or 2 VLAN tags) into `dst`.
+/// Returns the total header length written (`14`, `18`, or `22`).
+pub fun WriteEthernetHeader(hdr: EthernetHeader, dst: Slice[U8]) -> I64 ! PktError {
+	let vCount = hdr.vlanCount as I64
+	if vCount < 0 || vCount > MAX_VLAN_TAGS {
+		return .Err(NewPktError(.TooManyVlanTags, "net-pkt: vlanCount must be 0, 1, or 2"))
+	}
+	if IsVlanEtherType(hdr.etherType) {
+		return .Err(NewPktError(.UnsupportedEtherType, "net-pkt: inner etherType must not be a VLAN TPID"))
+	}
+	let totalLen = ETH_HEADER_LEN + vCount * VLAN_TAG_LEN
+	if !HasBytes(dst.Len(), 0, totalLen) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for Ethernet header"))
+	}
+	if vCount >= 1 {
+		if hdr.outerVlan.pcp > 7u8 || hdr.outerVlan.vid > 0x0FFFu16 {
+			return .Err(NewPktError(.MalformedOption, "net-pkt: outer VLAN PCP/VID out of range"))
+		}
+	}
+	if vCount == 2 {
+		if hdr.innerVlan.pcp > 7u8 || hdr.innerVlan.vid > 0x0FFFu16 {
+			return .Err(NewPktError(.MalformedOption, "net-pkt: inner VLAN PCP/VID out of range"))
+		}
+	}
+
+	dst[13] = (hdr.etherType & 0xFFu16) as U8
+	dst[0] = hdr.dstMac[0]
+	dst[1] = hdr.dstMac[1]
+	dst[2] = hdr.dstMac[2]
+	dst[3] = hdr.dstMac[3]
+	dst[4] = hdr.dstMac[4]
+	dst[5] = hdr.dstMac[5]
+	dst[6] = hdr.srcMac[0]
+	dst[7] = hdr.srcMac[1]
+	dst[8] = hdr.srcMac[2]
+	dst[9] = hdr.srcMac[3]
+	dst[10] = hdr.srcMac[4]
+	dst[11] = hdr.srcMac[5]
+
+	if vCount == 0 {
+		dst[12] = ((hdr.etherType >> 8u16) & 0xFFu16) as U8
+		return .Ok(ETH_HEADER_LEN)
+	}
+
+	var off: I64 = 12
+	if vCount >= 1 {
+		let outerTpid = if IsVlanEtherType(hdr.outerVlan.tpid) {
+			hdr.outerVlan.tpid
+		} else if vCount == 2 {
+			ETHER_TYPE_QINQ
+		} else {
+			ETHER_TYPE_VLAN
+		}
+		PutU16Be(dst, off, outerTpid)
+		PutU16Be(dst, off + 2, hdr.outerVlan.Tci())
+		off += 4
+	}
+	if vCount == 2 {
+		let innerTpid = if IsVlanEtherType(hdr.innerVlan.tpid) {
+			hdr.innerVlan.tpid
+		} else {
+			ETHER_TYPE_VLAN
+		}
+		PutU16Be(dst, off, innerTpid)
+		PutU16Be(dst, off + 2, hdr.innerVlan.Tci())
+		off += 4
+	}
+	PutU16Be(dst, off, hdr.etherType)
+	.Ok(totalLen)
+}
+
+/// Parsed 28-byte IPv4-over-Ethernet ARP packet (RFC 826).
+pub struct ArpPacket {
+	pub htype: U16
+	pub ptype: U16
+	pub hlen: U8
+	pub plen: U8
+	pub operation: U16
+	pub senderMac: Array[U8, 6]
+	pub senderIp: Array[U8, 4]
+	pub targetMac: Array[U8, 6]
+	pub targetIp: Array[U8, 4]
+}
+
+def ArpPacket {
+	/// Returns a zero-initialized `ArpPacket`.
+	@Inline
+	pub fun Zero() -> ArpPacket {
+		ArpPacket{
+			htype: 0u16
+			ptype: 0u16
+			hlen: 0u8
+			plen: 0u8
+			operation: 0u16
+			senderMac: Array.Zero()
+			senderIp: Array.Zero()
+			targetMac: Array.Zero()
+			targetIp: Array.Zero()
+		}
+	}
+
+	/// Constructs a standard IPv4-over-Ethernet ARP Request packet.
+	pub fun Request(senderMac: Array[U8, 6], senderIp: Array[U8, 4], targetIp: Array[U8, 4]) -> ArpPacket {
+		ArpPacket{
+			htype: ARP_HTYPE_ETHERNET
+			ptype: ARP_PTYPE_IPV4
+			hlen: ARP_HLEN_ETHERNET
+			plen: ARP_PLEN_IPV4
+			operation: ARP_OP_REQUEST
+			senderMac: senderMac
+			senderIp: senderIp
+			targetMac: Array.Zero()
+			targetIp: targetIp
+		}
+	}
+
+	/// Constructs a standard IPv4-over-Ethernet ARP Reply packet.
+	pub fun Reply(
+		senderMac: Array[U8, 6],
+		senderIp: Array[U8, 4],
+		targetMac: Array[U8, 6],
+		targetIp: Array[U8, 4],
+	) -> ArpPacket {
+		ArpPacket{
+			htype: ARP_HTYPE_ETHERNET
+			ptype: ARP_PTYPE_IPV4
+			hlen: ARP_HLEN_ETHERNET
+			plen: ARP_PLEN_IPV4
+			operation: ARP_OP_REPLY
+			senderMac: senderMac
+			senderIp: senderIp
+			targetMac: targetMac
+			targetIp: targetIp
+		}
+	}
+}
+
+/// Parses and validates a 28-byte IPv4-over-Ethernet ARP packet.
+pub fun ParseArpPacket(buf: Slice[U8]) -> ArpPacket ! PktError {
+	if !HasBytes(buf.Len(), 0, ARP_PACKET_LEN) {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated ARP packet (< 28 bytes)"))
+	}
+	let htype = GetU16Be(buf, 0)
+	let ptype = GetU16Be(buf, 2)
+	let hlen = buf[4]
+	let plen = buf[5]
+	let operation = GetU16Be(buf, 6)
+
+	if htype != ARP_HTYPE_ETHERNET || ptype != ARP_PTYPE_IPV4 || hlen != ARP_HLEN_ETHERNET || plen != ARP_PLEN_IPV4 {
+		return .Err(NewPktError(.InvalidArp, "net-pkt: unsupported ARP hardware/protocol address format"))
+	}
+	if operation != ARP_OP_REQUEST && operation != ARP_OP_REPLY {
+		return .Err(NewPktError(.InvalidArp, "net-pkt: unsupported ARP operation code"))
+	}
+
+	var senderMac: Array[U8, 6] = Array.Zero()
+	var senderIp: Array[U8, 4] = Array.Zero()
+	var targetMac: Array[U8, 6] = Array.Zero()
+	var targetIp: Array[U8, 4] = Array.Zero()
+
+	var i: I64 = 0
+	for i < 6 {
+		senderMac[i] = buf[8 + i]
+		targetMac[i] = buf[18 + i]
+		i += 1
+	}
+	var j: I64 = 0
+	for j < 4 {
+		senderIp[j] = buf[14 + j]
+		targetIp[j] = buf[24 + j]
+		j += 1
+	}
+
+	.Ok(ArpPacket{
+		htype: htype
+		ptype: ptype
+		hlen: hlen
+		plen: plen
+		operation: operation
+		senderMac: senderMac
+		senderIp: senderIp
+		targetMac: targetMac
+		targetIp: targetIp
+	})
+}
+
+/// Encodes a 28-byte IPv4-over-Ethernet ARP packet into `dst` without allocating.
+pub fun WriteArpPacket(pkt: ArpPacket, dst: Slice[U8]) -> I64 ! PktError {
+	if !HasBytes(dst.Len(), 0, ARP_PACKET_LEN) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for ARP packet"))
+	}
+	if pkt.htype != ARP_HTYPE_ETHERNET || pkt.ptype != ARP_PTYPE_IPV4 ||
+			pkt.hlen != ARP_HLEN_ETHERNET || pkt.plen != ARP_PLEN_IPV4 {
+		return .Err(NewPktError(.InvalidArp, "net-pkt: invalid ARP header parameters"))
+	}
+	if pkt.operation != ARP_OP_REQUEST && pkt.operation != ARP_OP_REPLY {
+		return .Err(NewPktError(.InvalidArp, "net-pkt: invalid ARP operation code"))
+	}
+
+	PutU16Be(dst, 0, pkt.htype)
+	PutU16Be(dst, 2, pkt.ptype)
+	dst[4] = pkt.hlen
+	dst[5] = pkt.plen
+	PutU16Be(dst, 6, pkt.operation)
+
+	var i: I64 = 0
+	for i < 6 {
+		dst[8 + i] = pkt.senderMac[i]
+		dst[18 + i] = pkt.targetMac[i]
+		i += 1
+	}
+	var j: I64 = 0
+	for j < 4 {
+		dst[14 + j] = pkt.senderIp[j]
+		dst[24 + j] = pkt.targetIp[j]
+		j += 1
+	}
+	.Ok(ARP_PACKET_LEN)
+}

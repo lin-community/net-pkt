@@ -1,0 +1,66 @@
+# net-pkt
+
+零 GC、100% 安全纯 Lin 的 L2–L4 网络数据包解析器、构造器、流五元组检查与 RFC 校验和核心库。零外部依赖，所有线协议编解码与包解析模块均标记 `@file:NoGC`，可在原生（`x86_64` / `aarch64`）、`wasm32-wasi`、`js-none` 及 `--bare`（含 `riscv32-none --bare`）目标下零警告通过编译。
+
+面向路由器、NAT/防火墙、抓包（`pcap`）、裸机网络栈、虚拟机网络与隧道协议栈提供统一的 L1 基础组件。
+
+## 特性
+
+- **RFC 1071 校验和内核（`src/checksum.lin`，`@file:NoGC`）**：
+  - 提供 `InternetChecksum`、`InternetChecksumAdd`、`InternetChecksumAddU16`、`InternetChecksumAddU32`、`FinishChecksum`、`VerifyChecksum`。
+  - 采用基于安全 `core.simd.U8x16.LoadSlice` 的 16 字节批处理 `U64` 奇偶分离累加循环，零堆分配，全部使用防溢出减法边界检查（`n - i >= 16`、`n - i >= 2`）。
+  - 完整支持 IPv4 头部校验和、IPv4/IPv6 TCP 与 UDP 伪首部校验和（遵循 RFC 768 / RFC 8200 的 `0x0000 -> 0xFFFF` 规则）以及 ICMPv4/ICMPv6 校验和。
+- **Ethernet II、802.1Q / QinQ VLAN 与 ARP（`src/eth_arp.lin`，`@file:NoGC`）**：
+  - 支持标准 14 字节 Ethernet II 帧（IPv4 `0x0800`、ARP `0x0806`、802.1Q VLAN `0x8100`、802.1ad QinQ `0x88A8`、IPv6 `0x86DD`）。
+  - 支持单层 802.1Q 与双层 QinQ VLAN 标签（PCP / DEI / VID），内置最大层数硬上限（`MAX_VLAN_TAGS = 2`）。
+  - 零分配 28 字节 IPv4-over-Ethernet ARP 请求/应答解析与写入。
+- **IPv4 / IPv6 与有界扩展头遍历（`src/ipv4_ipv6.lin`，`@file:NoGC`）**：
+  - IPv4（`20..60B`）：严格校验 `version == 4`、`IHL >= 5`、`IHL*4 <= totalLen <= buf.Len()`，完整解析 DSCP/ECN、DF/MF/fragOffset、TTL、协议号与选项/载荷切片，并提供直接基于寄存器计算校验和的高速写入器。
+  - IPv6（`40B`）：严格校验 `version == 6`、Traffic Class、20 位 Flow Label、`payloadLen <= remaining`、Next Header、Hop Limit。
+  - 有界 IPv6 扩展头遍历器（支持 `Hop-by-Hop`、`Routing`、`Fragment`、`AH`、`DstOpts`、`Mobility`、`NoNext`），硬上限 `MAX_IPV6_EXT_HEADERS = 16`，防御循环/超深扩展头链 DoS。
+- **L4 传输与控制协议（`src/transport.lin`，`@file:NoGC`）**：
+  - ICMPv4（`8B`）与 ICMPv6（`8B`）首部解析、Echo ID/Seq 辅助方法与带校验和打包。
+  - UDP（`8B`）：严格校验 `8 <= length <= remaining`，IPv4 UDP 单遍拷贝+校验和写入，IPv6 UDP 强制校验和写入。
+  - TCP（`20..60B`）：严格校验 `dataOffset >= 5`，支持 8 个控制标志位（`FIN`/`SYN`/`RST`/`PSH`/`ACK`/`URG`/`ECE`/`CWR`），内置有界选项解析器（`MSS`、`WScale`、`SACK-Permitted`、`Timestamp`、`NOP`、`EOL`），拒绝 `len < 2` 以防御零长度选项死循环攻击。
+- **统一包检查器与五元组流哈希（`src/packet.lin`，`@file:NoGC`）**：
+  - `ParseEthernetPacket` 与 `ParseIpPacket` 零分配完成 L2 -> L3 -> L4 联合解析。
+  - 提取 `FlowKey` 五元组，支持 `Reverse()`、确定性 64 位 `FlowHash` 与双向一致的 `SymmetricHash`（适用于 RSS / NAT / 连接跟踪）。
+
+## 使用示例
+
+在 `lin.toml` 中通过合法模块别名引入 `net-pkt`（Lin 模块名不允许包含 `-`）：
+
+```toml
+[dependencies]
+net_pkt = { git = "https://github.com/lin-community/net-pkt", tag = "0.1.0" }
+```
+
+```lin
+import net_pkt
+
+fun InspectFrame(wire: Slice[U8]) -> U64 {
+	let pkt = match net_pkt.ParseEthernetPacket(wire) {
+		.Ok(p) => p
+		.Err(err) => panic err.message
+	}
+	if pkt.hasFlow {
+		return pkt.FlowHash()
+	}
+	0u64
+}
+```
+
+## 基准测试
+
+在 `aarch64-macos`（`lin 0.22.0-dev`）下运行 `lin bench --samples 5 --compare p3_base .` 实测结果：
+
+| Benchmark | 优化前 (`p3_base`) | 优化后 | 变化 | 吞吐量 | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BenchInternetChecksum64KB` | `36.1 us` (`1.69 GB/s`) | `17.4 us` | `-51.9%` | `3.51 GB/s` | `0 B` | `0` |
+| `BenchParseEthIpv4Tcp` | `571.9 ns` (`196.8 MB/s`) | `382.6 ns` | `-33.1%` | `294.1 MB/s` | `0 B` | `0` |
+| `BenchBuildEthIpv4Udp` | `316.5 ns` (`319.4 MB/s`) | `283.2 ns` | `-10.5%` | `356.9 MB/s` | `0 B` | `0` |
+| `BenchParseIpv6Tcp5Tuple` | `558.8 ns` (`211.6 MB/s`) | `382.0 ns` | `-31.6%` | `309.5 MB/s` | `0 B` | `0` |
+
+## 许可证
+
+采用 Apache License 2.0 许可协议，详见 [LICENSE](LICENSE)。

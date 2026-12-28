@@ -1,0 +1,274 @@
+//! RFC 1071 Internet ones-complement checksum kernel and L3/L4 pseudo-header checksums.
+//! 100% safe pure Lin, `@file:NoGC`, zero allocations.
+@file:NoGC
+
+import core.simd
+
+/// Adds big-endian 16-bit words from `data` into the running 64-bit ones-complement accumulator `acc`.
+/// Uses a 100% safe, zero-GC 16-byte SIMD-loaded `U64` batched accumulation loop with
+/// overflow-safe subtraction bounds (`n - i >= 16`, `n - i >= 2`).
+/// If `data.Len()` is odd, the final byte is padded with a trailing zero byte (`byte << 8`),
+/// matching RFC 1071 Section 4.1.
+pub fun InternetChecksumAdd(acc: U64, data: Slice[U8]) -> U64 {
+	let n = data.Len()
+	var i: I64 = 0
+	var hi: U64 = 0u64
+	var lo: U64 = 0u64
+
+	// Load 16 bytes per iteration with a single bounds check via safe `core.simd.U8x16.LoadSlice`
+	// and accumulate even/odd byte lanes directly into U64 sums without per-word shifts.
+	for n - i >= 16 {
+		let v = simd.U8x16.LoadSlice(data, i)
+		hi += v.lanes[0] as U64 + v.lanes[2] as U64 + v.lanes[4] as U64 + v.lanes[6] as U64 +
+			v.lanes[8] as U64 + v.lanes[10] as U64 + v.lanes[12] as U64 + v.lanes[14] as U64
+		lo += v.lanes[1] as U64 + v.lanes[3] as U64 + v.lanes[5] as U64 + v.lanes[7] as U64 +
+			v.lanes[9] as U64 + v.lanes[11] as U64 + v.lanes[13] as U64 + v.lanes[15] as U64
+		i += 16
+	}
+	for n - i >= 2 {
+		hi += data[i] as U64
+		lo += data[i + 1] as U64
+		i += 2
+	}
+	if i < n {
+		hi += data[i] as U64
+	}
+
+	// Fold even-byte sum into 32 bits before shifting left by 8 so `(hiFold << 8)` never overflows U64.
+	let hiFold = (hi & 0xFFFFFFFFu64) + (hi >> 32u64)
+	let loFold = (lo & 0xFFFFFFFFu64) + (lo >> 32u64)
+	let accFold = (acc & 0xFFFFFFFFu64) + (acc >> 32u64)
+	accFold + (hiFold << 8u64) + loFold
+}
+
+/// Adds a single 16-bit big-endian word to the checksum accumulator.
+@Inline
+pub fun InternetChecksumAddU16(acc: U64, v: U16) -> U64 {
+	acc + v as U64
+}
+
+/// Adds a 32-bit value (as two 16-bit words) to the checksum accumulator.
+@Inline
+pub fun InternetChecksumAddU32(acc: U64, v: U32) -> U64 {
+	acc + (v >> 16u32) as U64 + (v & 0xFFFFu32) as U64
+}
+
+/// Adds an IPv4 address (4 bytes) to the checksum accumulator.
+@Inline
+fun AddIpv4AddrSum(acc: U64, addr: Array[U8, 4]) -> U64 {
+	let w0 = ((addr[0] as U64) << 8u64) | (addr[1] as U64)
+	let w1 = ((addr[2] as U64) << 8u64) | (addr[3] as U64)
+	acc + w0 + w1
+}
+
+/// Adds an IPv6 address (16 bytes) to the checksum accumulator.
+@Inline
+fun AddIpv6AddrSum(acc: U64, addr: Array[U8, 16]) -> U64 {
+	var sum = acc
+	sum += ((addr[0] as U64) << 8u64) | (addr[1] as U64)
+	sum += ((addr[2] as U64) << 8u64) | (addr[3] as U64)
+	sum += ((addr[4] as U64) << 8u64) | (addr[5] as U64)
+	sum += ((addr[6] as U64) << 8u64) | (addr[7] as U64)
+	sum += ((addr[8] as U64) << 8u64) | (addr[9] as U64)
+	sum += ((addr[10] as U64) << 8u64) | (addr[11] as U64)
+	sum += ((addr[12] as U64) << 8u64) | (addr[13] as U64)
+	sum += ((addr[14] as U64) << 8u64) | (addr[15] as U64)
+	sum
+}
+
+/// Folds a 64-bit ones-complement accumulator into a 16-bit RFC 1071 checksum.
+@Inline
+pub fun FinishChecksum(acc: U64) -> U16 {
+	var s = (acc & 0xFFFFFFFFu64) + (acc >> 32u64)
+	s = (s & 0xFFFFFFFFu64) + (s >> 32u64)
+	s = (s & 0xFFFFu64) + (s >> 16u64)
+	s = (s & 0xFFFFu64) + (s >> 16u64)
+	(~s & 0xFFFFu64) as U16
+}
+
+/// Computes the RFC 1071 16-bit Internet checksum of `data`.
+pub fun InternetChecksum(data: Slice[U8]) -> U16 {
+	FinishChecksum(InternetChecksumAdd(0u64, data))
+}
+
+/// Verifies that `data` (including its embedded checksum field) satisfies RFC 1071 (`Finish == 0`).
+pub fun VerifyChecksum(data: Slice[U8]) -> Bool {
+	FinishChecksum(InternetChecksumAdd(0u64, data)) == 0u16
+}
+
+/// Computes the IPv4 header checksum over `hdr` (`20..60` bytes), ignoring bytes `[10..12]`
+/// without mutating the input buffer.
+@Inline
+pub fun Ipv4HeaderChecksum(hdr: Slice[U8]) -> U16 {
+	let n = hdr.Len()
+	if n < 20 {
+		return 0u16
+	}
+	if n == 20 {
+		let b19 = hdr[19] as U64
+		let hi = hdr[0] as U64 + hdr[2] as U64 + hdr[4] as U64 + hdr[6] as U64 + hdr[8] as U64 +
+			hdr[12] as U64 + hdr[14] as U64 + hdr[16] as U64 + hdr[18] as U64
+		let lo = hdr[1] as U64 + hdr[3] as U64 + hdr[5] as U64 + hdr[7] as U64 + hdr[9] as U64 +
+			hdr[13] as U64 + hdr[15] as U64 + hdr[17] as U64 + b19
+		return FinishChecksum((hi << 8u64) + lo)
+	}
+	var sum = InternetChecksumAdd(0u64, hdr[0..10])
+	sum = InternetChecksumAdd(sum, hdr[12..n])
+	FinishChecksum(sum)
+}
+
+/// Verifies an IPv4 header checksum over `hdr` (`20..60` bytes).
+pub fun VerifyIpv4HeaderChecksum(hdr: Slice[U8]) -> Bool {
+	if hdr.Len() < 20 || hdr.Len() > 60 || (hdr.Len() & 3) != 0 {
+		return false
+	}
+	VerifyChecksum(hdr)
+}
+
+/// Computes the partial ones-complement sum of the IPv4 pseudo-header (RFC 768 / RFC 793).
+@Inline
+pub fun Ipv4PseudoHeaderSum(src: Array[U8, 4], dst: Array[U8, 4], proto: U8, upperLen: U16) -> U64 {
+	var sum = AddIpv4AddrSum(0u64, src)
+	sum = AddIpv4AddrSum(sum, dst)
+	sum += proto as U64
+	sum += upperLen as U64
+	sum
+}
+
+/// Computes the partial ones-complement sum of the IPv6 pseudo-header (RFC 8200 Section 8.1).
+@Inline
+pub fun Ipv6PseudoHeaderSum(src: Array[U8, 16], dst: Array[U8, 16], nextHeader: U8, upperLen: U32) -> U64 {
+	var sum = AddIpv6AddrSum(0u64, src)
+	sum = AddIpv6AddrSum(sum, dst)
+	sum = InternetChecksumAddU32(sum, upperLen)
+	sum += nextHeader as U64
+	sum
+}
+
+/// Sums a slice while treating the 16-bit checksum field at `[skipOff .. skipOff + 2)` as zero.
+/// `skipOff` must be even and `HasBytes(buf.Len(), skipOff, 2)` must hold.
+fun AddWithZeroedField(acc: U64, buf: Slice[U8], skipOff: I64) -> U64 {
+	var sum = InternetChecksumAdd(acc, buf[0..skipOff])
+	sum = InternetChecksumAdd(sum, buf[skipOff + 2..buf.Len()])
+	sum
+}
+
+/// Computes the IPv4 TCP checksum over `tcpSegment` (header + payload), ignoring bytes `[16..18]`.
+pub fun Ipv4TcpChecksum(src: Array[U8, 4], dst: Array[U8, 4], tcpSegment: Slice[U8]) -> U16 {
+	if tcpSegment.Len() < 20 || tcpSegment.Len() > 65535 {
+		return 0u16
+	}
+	let pseudo = Ipv4PseudoHeaderSum(src, dst, IP_PROTO_TCP, tcpSegment.Len() as U16)
+	FinishChecksum(AddWithZeroedField(pseudo, tcpSegment, 16))
+}
+
+/// Verifies the IPv4 TCP checksum over `tcpSegment` (header + payload).
+pub fun VerifyIpv4TcpChecksum(src: Array[U8, 4], dst: Array[U8, 4], tcpSegment: Slice[U8]) -> Bool {
+	if tcpSegment.Len() < 20 || tcpSegment.Len() > 65535 {
+		return false
+	}
+	let pseudo = Ipv4PseudoHeaderSum(src, dst, IP_PROTO_TCP, tcpSegment.Len() as U16)
+	FinishChecksum(InternetChecksumAdd(pseudo, tcpSegment)) == 0u16
+}
+
+/// Computes the IPv4 UDP checksum over `udpDatagram` (header + payload), ignoring bytes `[6..8]`.
+/// Per RFC 768, a computed checksum of `0x0000` is transmitted as `0xFFFF`.
+pub fun Ipv4UdpChecksum(src: Array[U8, 4], dst: Array[U8, 4], udpDatagram: Slice[U8]) -> U16 {
+	if udpDatagram.Len() < 8 || udpDatagram.Len() > 65535 {
+		return 0u16
+	}
+	let pseudo = Ipv4PseudoHeaderSum(src, dst, IP_PROTO_UDP, udpDatagram.Len() as U16)
+	let csum = FinishChecksum(AddWithZeroedField(pseudo, udpDatagram, 6))
+	if csum == 0u16 { 0xFFFFu16 } else { csum }
+}
+
+/// Verifies the IPv4 UDP checksum over `udpDatagram`.
+/// Per RFC 768, an embedded checksum of `0x0000` indicates checksum omitted and returns `true`.
+pub fun VerifyIpv4UdpChecksum(src: Array[U8, 4], dst: Array[U8, 4], udpDatagram: Slice[U8]) -> Bool {
+	if udpDatagram.Len() < 8 || udpDatagram.Len() > 65535 {
+		return false
+	}
+	let embedded = GetU16Be(udpDatagram, 6)
+	if embedded == 0u16 {
+		return true
+	}
+	let pseudo = Ipv4PseudoHeaderSum(src, dst, IP_PROTO_UDP, udpDatagram.Len() as U16)
+	FinishChecksum(InternetChecksumAdd(pseudo, udpDatagram)) == 0u16
+}
+
+/// Computes the IPv6 TCP checksum over `tcpSegment` (header + payload), ignoring bytes `[16..18]`.
+pub fun Ipv6TcpChecksum(src: Array[U8, 16], dst: Array[U8, 16], tcpSegment: Slice[U8]) -> U16 {
+	if tcpSegment.Len() < 20 || tcpSegment.Len() > 4294967295 {
+		return 0u16
+	}
+	let pseudo = Ipv6PseudoHeaderSum(src, dst, IP_PROTO_TCP, tcpSegment.Len() as U32)
+	FinishChecksum(AddWithZeroedField(pseudo, tcpSegment, 16))
+}
+
+/// Verifies the IPv6 TCP checksum over `tcpSegment` (header + payload).
+pub fun VerifyIpv6TcpChecksum(src: Array[U8, 16], dst: Array[U8, 16], tcpSegment: Slice[U8]) -> Bool {
+	if tcpSegment.Len() < 20 || tcpSegment.Len() > 4294967295 {
+		return false
+	}
+	let pseudo = Ipv6PseudoHeaderSum(src, dst, IP_PROTO_TCP, tcpSegment.Len() as U32)
+	FinishChecksum(InternetChecksumAdd(pseudo, tcpSegment)) == 0u16
+}
+
+/// Computes the IPv6 UDP checksum over `udpDatagram` (header + payload), ignoring bytes `[6..8]`.
+/// Per RFC 8200 Section 8.1, a computed checksum of `0x0000` is transmitted as `0xFFFF`.
+pub fun Ipv6UdpChecksum(src: Array[U8, 16], dst: Array[U8, 16], udpDatagram: Slice[U8]) -> U16 {
+	if udpDatagram.Len() < 8 || udpDatagram.Len() > 65535 {
+		return 0u16
+	}
+	let pseudo = Ipv6PseudoHeaderSum(src, dst, IP_PROTO_UDP, udpDatagram.Len() as U32)
+	let csum = FinishChecksum(AddWithZeroedField(pseudo, udpDatagram, 6))
+	if csum == 0u16 { 0xFFFFu16 } else { csum }
+}
+
+/// Verifies the IPv6 UDP checksum over `udpDatagram`.
+/// Per RFC 8200 Section 8.1, a zero UDP checksum in IPv6 is invalid and returns `false`.
+pub fun VerifyIpv6UdpChecksum(src: Array[U8, 16], dst: Array[U8, 16], udpDatagram: Slice[U8]) -> Bool {
+	if udpDatagram.Len() < 8 || udpDatagram.Len() > 65535 {
+		return false
+	}
+	if GetU16Be(udpDatagram, 6) == 0u16 {
+		return false
+	}
+	let pseudo = Ipv6PseudoHeaderSum(src, dst, IP_PROTO_UDP, udpDatagram.Len() as U32)
+	FinishChecksum(InternetChecksumAdd(pseudo, udpDatagram)) == 0u16
+}
+
+/// Computes the ICMPv4 checksum over `icmpPacket` (header + payload), ignoring bytes `[2..4]`.
+pub fun Icmpv4Checksum(icmpPacket: Slice[U8]) -> U16 {
+	if icmpPacket.Len() < 8 {
+		return 0u16
+	}
+	FinishChecksum(AddWithZeroedField(0u64, icmpPacket, 2))
+}
+
+/// Verifies the ICMPv4 checksum over `icmpPacket`.
+pub fun VerifyIcmpv4Checksum(icmpPacket: Slice[U8]) -> Bool {
+	if icmpPacket.Len() < 8 {
+		return false
+	}
+	VerifyChecksum(icmpPacket)
+}
+
+/// Computes the ICMPv6 checksum over `icmpv6Packet` using the IPv6 pseudo-header (`nextHeader = 58`),
+/// ignoring bytes `[2..4]`.
+pub fun Icmpv6Checksum(src: Array[U8, 16], dst: Array[U8, 16], icmpv6Packet: Slice[U8]) -> U16 {
+	if icmpv6Packet.Len() < 8 || icmpv6Packet.Len() > 4294967295 {
+		return 0u16
+	}
+	let pseudo = Ipv6PseudoHeaderSum(src, dst, IP_PROTO_ICMPV6, icmpv6Packet.Len() as U32)
+	FinishChecksum(AddWithZeroedField(pseudo, icmpv6Packet, 2))
+}
+
+/// Verifies the ICMPv6 checksum over `icmpv6Packet`.
+pub fun VerifyIcmpv6Checksum(src: Array[U8, 16], dst: Array[U8, 16], icmpv6Packet: Slice[U8]) -> Bool {
+	if icmpv6Packet.Len() < 8 || icmpv6Packet.Len() > 4294967295 {
+		return false
+	}
+	let pseudo = Ipv6PseudoHeaderSum(src, dst, IP_PROTO_ICMPV6, icmpv6Packet.Len() as U32)
+	FinishChecksum(InternetChecksumAdd(pseudo, icmpv6Packet)) == 0u16
+}
