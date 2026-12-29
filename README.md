@@ -1,6 +1,8 @@
 # net-pkt
 
-Zero-GC, 100% safe pure-Lin L2–L4 network packet parser, builder, flow inspector, and RFC checksum kernel. Zero external dependencies, `@file:NoGC` across all wire codecs and packet inspection modules, compiling cleanly on native (`x86_64` / `aarch64`), `wasm32-wasi`, `js-none`, and `--bare` (including `riscv32-none --bare`).
+English | [简体中文](README.zh-CN.md)
+
+Zero-GC, 100% safe pure-Lin L2–L4 network packet parser, builder, flow inspector, and RFC checksum kernel. Zero external dependencies, `@file:NoGC` across all wire codecs and packet inspection modules, compiling cleanly on native (`x86_64` / `aarch64`), `wasm32-wasi`, `js-none`, and `--bare` (including `riscv32-none --bare`). Requires Lin `>=0.22.0`.
 
 Designed as the shared L1 wire-protocol foundation for routers, NAT/firewalls, packet capture (`pcap`), bare-metal networking, virtual machine networking, and tunnel stacks.
 
