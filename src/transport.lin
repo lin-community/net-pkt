@@ -2,6 +2,8 @@
 //! (including bounded TCP option parsing immune to zero-length option infinite loops).
 @file:NoGC
 
+import core.simd
+
 /// Fixed ICMPv4 header size in bytes.
 pub const ICMP_HEADER_LEN: I64 = 8
 
@@ -348,6 +350,31 @@ pub fun WriteUdpPacketIpv4(
 	var lo: U64 = 0u64
 	var i: I64 = 0
 	var d: I64 = UDP_HEADER_LEN
+	for pLen - i >= 16 {
+		let v = simd.U8x16.LoadSlice(payload, i)
+		dst[d + 15] = v.lanes[15]
+		dst[d] = v.lanes[0]
+		dst[d + 1] = v.lanes[1]
+		dst[d + 2] = v.lanes[2]
+		dst[d + 3] = v.lanes[3]
+		dst[d + 4] = v.lanes[4]
+		dst[d + 5] = v.lanes[5]
+		dst[d + 6] = v.lanes[6]
+		dst[d + 7] = v.lanes[7]
+		dst[d + 8] = v.lanes[8]
+		dst[d + 9] = v.lanes[9]
+		dst[d + 10] = v.lanes[10]
+		dst[d + 11] = v.lanes[11]
+		dst[d + 12] = v.lanes[12]
+		dst[d + 13] = v.lanes[13]
+		dst[d + 14] = v.lanes[14]
+		hi += v.lanes[0] as U64 + v.lanes[2] as U64 + (v.lanes[4] as U64 + v.lanes[6] as U64) +
+			(v.lanes[8] as U64 + v.lanes[10] as U64 + (v.lanes[12] as U64 + v.lanes[14] as U64))
+		lo += v.lanes[1] as U64 + v.lanes[3] as U64 + (v.lanes[5] as U64 + v.lanes[7] as U64) +
+			(v.lanes[9] as U64 + v.lanes[11] as U64 + (v.lanes[13] as U64 + v.lanes[15] as U64))
+		i += 16
+		d += 16
+	}
 	for pLen - i >= 2 {
 		let b0 = payload[i]
 		let b1 = payload[i + 1]

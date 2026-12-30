@@ -34,7 +34,7 @@ Add `net-pkt` to `lin.toml` with a module alias (since Lin module identifiers ca
 
 ```toml
 [dependencies]
-net_pkt = { git = "https://github.com/lin-community/net-pkt", tag = "0.1.0" }
+net_pkt = { git = "https://github.com/lin-community/net-pkt", tag = "0.1.1" }
 ```
 
 ```lin
@@ -54,14 +54,14 @@ fun InspectFrame(wire: Slice[U8]) -> U64 {
 
 ## Benchmarks
 
-Measured with `lin bench --samples 5 --compare p3_base .` on `aarch64-macos` (`lin 0.22.0-dev`):
+Measured with `lin bench --opt speed --samples 5 --time 200ms .` on `aarch64-macos` (`Lin 0.22.0-rc.1`):
 
-| Benchmark | Baseline (`p3_base`) | Optimized | Delta | Throughput | B/op | allocs/op |
+| Benchmark | `0.1.0` Baseline | `0.1.1` Optimized | Speedup | Throughput | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchInternetChecksum64KB` | `36.1 us` (`1.69 GB/s`) | `17.4 us` | `-51.9%` | `3.51 GB/s` | `0 B` | `0` |
-| `BenchParseEthIpv4Tcp` | `571.9 ns` (`196.8 MB/s`) | `382.6 ns` | `-33.1%` | `294.1 MB/s` | `0 B` | `0` |
-| `BenchBuildEthIpv4Udp` | `316.5 ns` (`319.4 MB/s`) | `283.2 ns` | `-10.5%` | `356.9 MB/s` | `0 B` | `0` |
-| `BenchParseIpv6Tcp5Tuple` | `558.8 ns` (`211.6 MB/s`) | `382.0 ns` | `-31.6%` | `309.5 MB/s` | `0 B` | `0` |
+| `BenchInternetChecksum64KB` | `16.8 us` (`3.63 GB/s`) | **`14.6 us`** | **1.15×** | **`4.18 GB/s`** | `0 B` | `0` |
+| `BenchParseEthIpv4Tcp` | `332.2 ns` (`338.8 MB/s`) | **`281.8 ns`** | **1.18×** | **`399.3 MB/s`** | `0 B` | `0` |
+| `BenchBuildEthIpv4Udp` | `263.5 ns` (`383.6 MB/s`) | **`171.9 ns`** | **1.53×** | **`588.1 MB/s`** | `0 B` | `0` |
+| `BenchParseIpv6Tcp5Tuple` | `357.8 ns` (`330.5 MB/s`) | **`273.6 ns`** | **1.31×** | **`432.3 MB/s`** | `0 B` | `0` |
 
 ## License
 

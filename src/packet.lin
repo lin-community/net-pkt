@@ -274,7 +274,7 @@ def ParsedPacket {
 	}
 }
 
-fun ParseL4Direct(
+fun ParseL4NonTcp(
 	var pkt: ParsedPacket,
 	buf: Slice[U8],
 	proto: U8,
@@ -282,50 +282,7 @@ fun ParseL4Direct(
 	l4Len: I64,
 	isIpv6: Bool,
 ) -> Unit ! PktError {
-	if !HasBytes(buf.Len(), l4Off, l4Len) {
-		return .Err(NewPktError(.TruncatedHeader, "net-pkt: L4 slice bounds out of range"))
-	}
-	pkt.l4Offset = l4Off
-	pkt.l4Len = l4Len
-	pkt.flow.protocol = proto
-
-	if proto == IP_PROTO_TCP {
-		if l4Len < TCP_MIN_HEADER_LEN {
-			return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated TCP header (< 20 bytes)"))
-		}
-		let tv = simd.U8x16.LoadSlice(buf, l4Off)
-		let dataOffset = tv.lanes[12] >> 4u8
-		if dataOffset < 5u8 {
-			return .Err(NewPktError(.InvalidHeaderLength, "net-pkt: TCP dataOffset < 5"))
-		}
-		let hdrLen = dataOffset as I64 * 4
-		if l4Len < hdrLen {
-			return .Err(NewPktError(.TruncatedHeader, "net-pkt: TCP buffer shorter than dataOffset*4"))
-		}
-		let srcPort = ((tv.lanes[0] as U16) << 8u16) | (tv.lanes[1] as U16)
-		let dstPort = ((tv.lanes[2] as U16) << 8u16) | (tv.lanes[3] as U16)
-		pkt.l4Kind = .Tcp
-		pkt.tcp.srcPort = srcPort
-		pkt.tcp.dstPort = dstPort
-		pkt.tcp.seqNum = ((tv.lanes[4] as U32) << 24u32) | ((tv.lanes[5] as U32) << 16u32) |
-			((tv.lanes[6] as U32) << 8u32) | (tv.lanes[7] as U32)
-		pkt.tcp.ackNum = ((tv.lanes[8] as U32) << 24u32) | ((tv.lanes[9] as U32) << 16u32) |
-			((tv.lanes[10] as U32) << 8u32) | (tv.lanes[11] as U32)
-		pkt.tcp.dataOffset = dataOffset
-		pkt.tcp.flags = tv.lanes[13]
-		pkt.tcp.windowSize = ((tv.lanes[14] as U16) << 8u16) | (tv.lanes[15] as U16)
-		pkt.tcp.checksum = GetU16Be(buf, l4Off + 16)
-		pkt.tcp.urgentPtr = GetU16Be(buf, l4Off + 18)
-		pkt.tcp.headerLen = hdrLen
-		pkt.tcp.optionsOffset = TCP_MIN_HEADER_LEN
-		pkt.tcp.optionsLen = hdrLen - TCP_MIN_HEADER_LEN
-		pkt.tcp.payloadOffset = hdrLen
-		pkt.tcp.payloadLen = l4Len - hdrLen
-		pkt.payloadOffset = l4Off + hdrLen
-		pkt.payloadLen = l4Len - hdrLen
-		pkt.flow.srcPort = srcPort
-		pkt.flow.dstPort = dstPort
-	} else if proto == IP_PROTO_UDP {
+	if proto == IP_PROTO_UDP {
 		if l4Len < UDP_HEADER_LEN {
 			return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated UDP header (< 8 bytes)"))
 		}
@@ -391,6 +348,64 @@ fun ParseL4Direct(
 	.Ok(.())
 }
 
+@Inline
+fun ParseL4Direct(
+	var pkt: ParsedPacket,
+	buf: Slice[U8],
+	proto: U8,
+	l4Off: I64,
+	l4Len: I64,
+	isIpv6: Bool,
+) -> Unit ! PktError {
+	if !HasBytes(buf.Len(), l4Off, l4Len) {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: L4 slice bounds out of range"))
+	}
+	pkt.l4Offset = l4Off
+	pkt.l4Len = l4Len
+	pkt.flow.protocol = proto
+
+	if proto == IP_PROTO_TCP {
+		if l4Len < TCP_MIN_HEADER_LEN {
+			return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated TCP header (< 20 bytes)"))
+		}
+		let tv = simd.U8x16.LoadSlice(buf, l4Off)
+		let dataOffset = tv.lanes[12] >> 4u8
+		if dataOffset < 5u8 {
+			return .Err(NewPktError(.InvalidHeaderLength, "net-pkt: TCP dataOffset < 5"))
+		}
+		let hdrLen = dataOffset as I64 * 4
+		if l4Len < hdrLen {
+			return .Err(NewPktError(.TruncatedHeader, "net-pkt: TCP buffer shorter than dataOffset*4"))
+		}
+		let srcPort = ((tv.lanes[0] as U16) << 8u16) | (tv.lanes[1] as U16)
+		let dstPort = ((tv.lanes[2] as U16) << 8u16) | (tv.lanes[3] as U16)
+		pkt.l4Kind = .Tcp
+		pkt.tcp.srcPort = srcPort
+		pkt.tcp.dstPort = dstPort
+		pkt.tcp.seqNum = ((tv.lanes[4] as U32) << 24u32) | ((tv.lanes[5] as U32) << 16u32) |
+			((tv.lanes[6] as U32) << 8u32) | (tv.lanes[7] as U32)
+		pkt.tcp.ackNum = ((tv.lanes[8] as U32) << 24u32) | ((tv.lanes[9] as U32) << 16u32) |
+			((tv.lanes[10] as U32) << 8u32) | (tv.lanes[11] as U32)
+		pkt.tcp.dataOffset = dataOffset
+		pkt.tcp.flags = tv.lanes[13]
+		pkt.tcp.windowSize = ((tv.lanes[14] as U16) << 8u16) | (tv.lanes[15] as U16)
+		pkt.tcp.checksum = GetU16Be(buf, l4Off + 16)
+		pkt.tcp.urgentPtr = GetU16Be(buf, l4Off + 18)
+		pkt.tcp.headerLen = hdrLen
+		pkt.tcp.optionsOffset = TCP_MIN_HEADER_LEN
+		pkt.tcp.optionsLen = hdrLen - TCP_MIN_HEADER_LEN
+		pkt.tcp.payloadOffset = hdrLen
+		pkt.tcp.payloadLen = l4Len - hdrLen
+		pkt.payloadOffset = l4Off + hdrLen
+		pkt.payloadLen = l4Len - hdrLen
+		pkt.flow.srcPort = srcPort
+		pkt.flow.dstPort = dstPort
+		return .Ok(.())
+	}
+	ParseL4NonTcp(var pkt, buf, proto, l4Off, l4Len, isIpv6)
+}
+
+@Inline
 fun ParseIpv4Direct(var pkt: ParsedPacket, buf: Slice[U8], l3Off: I64) -> Unit ! PktError {
 	let n = buf.Len()
 	if !HasBytes(n, l3Off, IPV4_MIN_HEADER_LEN) {
@@ -486,6 +501,7 @@ fun ParseIpv4Direct(var pkt: ParsedPacket, buf: Slice[U8], l3Off: I64) -> Unit !
 	ParseL4Direct(var pkt, buf, proto, l4Off, l4Len, false)
 }
 
+@Inline
 fun ParseIpv6Direct(var pkt: ParsedPacket, buf: Slice[U8], l3Off: I64) -> Unit ! PktError {
 	let n = buf.Len()
 	if !HasBytes(n, l3Off, IPV6_HEADER_LEN) {

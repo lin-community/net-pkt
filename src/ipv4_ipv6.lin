@@ -231,14 +231,6 @@ pub fun WriteIpv4Header(hdr: Ipv4Header, options: Slice[U8], dst: Slice[U8], com
 	let b0 = (4u8 << 4u8) | (ihl & 0x0Fu8)
 	let b1 = (hdr.dscp << 2u8) | (hdr.ecn & 0x03u8)
 	let flagsFrag = (((hdr.flags & 0x07u8) as U16) << 13u16) | (hdr.fragOffset & 0x1FFFu16)
-	dst[0] = b0
-	dst[1] = b1
-	PutU16Be(dst, 2, hdr.totalLen)
-	PutU16Be(dst, 4, hdr.identification)
-	PutU16Be(dst, 6, flagsFrag)
-	dst[8] = hdr.ttl
-	dst[9] = hdr.protocol
-
 	let s0 = hdr.srcIp[0]
 	let s1 = hdr.srcIp[1]
 	let s2 = hdr.srcIp[2]
@@ -247,6 +239,14 @@ pub fun WriteIpv4Header(hdr: Ipv4Header, options: Slice[U8], dst: Slice[U8], com
 	let d1 = hdr.dstIp[1]
 	let d2 = hdr.dstIp[2]
 	let d3 = hdr.dstIp[3]
+	dst[19] = d3
+	dst[0] = b0
+	dst[1] = b1
+	PutU16Be(dst, 2, hdr.totalLen)
+	PutU16Be(dst, 4, hdr.identification)
+	PutU16Be(dst, 6, flagsFrag)
+	dst[8] = hdr.ttl
+	dst[9] = hdr.protocol
 	dst[12] = s0
 	dst[13] = s1
 	dst[14] = s2
@@ -254,7 +254,6 @@ pub fun WriteIpv4Header(hdr: Ipv4Header, options: Slice[U8], dst: Slice[U8], com
 	dst[16] = d0
 	dst[17] = d1
 	dst[18] = d2
-	dst[19] = d3
 
 	if optLen > 0 {
 		try CopyInto(dst, IPV4_MIN_HEADER_LEN, options)

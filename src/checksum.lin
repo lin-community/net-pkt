@@ -15,8 +15,21 @@ pub fun InternetChecksumAdd(acc: U64, data: Slice[U8]) -> U64 {
 	var hi: U64 = 0u64
 	var lo: U64 = 0u64
 
-	// Load 16 bytes per iteration with a single bounds check via safe `core.simd.U8x16.LoadSlice`
-	// and accumulate even/odd byte lanes directly into U64 sums without per-word shifts.
+	// Unroll 32 bytes per iteration using one live safe `U8x16.LoadSlice` at a time
+	// (single bounds check per 16B, zero register spills, halved loop overhead).
+	for n - i >= 32 {
+		let v0 = simd.U8x16.LoadSlice(data, i)
+		hi += v0.lanes[0] as U64 + v0.lanes[2] as U64 + v0.lanes[4] as U64 + v0.lanes[6] as U64 +
+			v0.lanes[8] as U64 + v0.lanes[10] as U64 + v0.lanes[12] as U64 + v0.lanes[14] as U64
+		lo += v0.lanes[1] as U64 + v0.lanes[3] as U64 + v0.lanes[5] as U64 + v0.lanes[7] as U64 +
+			v0.lanes[9] as U64 + v0.lanes[11] as U64 + v0.lanes[13] as U64 + v0.lanes[15] as U64
+		let v1 = simd.U8x16.LoadSlice(data, i + 16)
+		hi += v1.lanes[0] as U64 + v1.lanes[2] as U64 + v1.lanes[4] as U64 + v1.lanes[6] as U64 +
+			v1.lanes[8] as U64 + v1.lanes[10] as U64 + v1.lanes[12] as U64 + v1.lanes[14] as U64
+		lo += v1.lanes[1] as U64 + v1.lanes[3] as U64 + v1.lanes[5] as U64 + v1.lanes[7] as U64 +
+			v1.lanes[9] as U64 + v1.lanes[11] as U64 + v1.lanes[13] as U64 + v1.lanes[15] as U64
+		i += 32
+	}
 	for n - i >= 16 {
 		let v = simd.U8x16.LoadSlice(data, i)
 		hi += v.lanes[0] as U64 + v.lanes[2] as U64 + v.lanes[4] as U64 + v.lanes[6] as U64 +
