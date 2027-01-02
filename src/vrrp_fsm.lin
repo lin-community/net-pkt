@@ -1,0 +1,314 @@
+//! Deterministic Sans-IO RFC 5798 §6.4 VRRPv3 virtual router state machine.
+//! Zero-GC (`@file:NoGC`), 100% safe pure Lin.
+@file:NoGC
+
+/// VRRPv3 virtual router state (RFC 5798 §6.3).
+pub enum VrrpState {
+	Initialize
+	Backup
+	Master
+}
+
+def VrrpState: Eq, ToString {
+	pub fun Eq(self, other: VrrpState) -> Bool {
+		match self {
+			.Initialize => match other {
+				.Initialize => true
+				_ => false
+			}
+			.Backup => match other {
+				.Backup => true
+				_ => false
+			}
+			.Master => match other {
+				.Master => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Initialize => "Initialize"
+			.Backup => "Backup"
+			.Master => "Master"
+		}
+	}
+}
+
+/// Configuration parameters for a Sans-IO VRRPv3 virtual router instance.
+/// For IPv4, `primaryIp` occupies bytes `[0..4]` with `[4..16]` zeroed.
+pub struct VrrpConfig {
+	pub vrid: U8
+	pub priority: U8
+	pub adverIntCs: U16
+	pub preempt: Bool
+	pub isIpv6: Bool
+	pub primaryIp: Array[U8, 16]
+	pub acceptMode: Bool
+}
+
+def VrrpConfig {
+	/// Constructs an IPv4 VRRPv3 router configuration with default preempt=true and 100 cs interval.
+	pub fun DefaultV4(vrid: U8, priority: U8, primaryIpv4: Array[U8, 4]) -> VrrpConfig {
+		var ip16: Array[U8, 16] = Array.Zero()
+		ip16[0] = primaryIpv4[0]
+		ip16[1] = primaryIpv4[1]
+		ip16[2] = primaryIpv4[2]
+		ip16[3] = primaryIpv4[3]
+		VrrpConfig{
+			vrid: vrid
+			priority: priority
+			adverIntCs: VRRP_DEFAULT_ADVER_INT_CS
+			preempt: true
+			isIpv6: false
+			primaryIp: ip16
+			acceptMode: false
+		}
+	}
+
+	/// Constructs an IPv6 VRRPv3 router configuration with default preempt=true and 100 cs interval.
+	pub fun DefaultV6(vrid: U8, priority: U8, primaryIpv6: Array[U8, 16]) -> VrrpConfig {
+		VrrpConfig{
+			vrid: vrid
+			priority: priority
+			adverIntCs: VRRP_DEFAULT_ADVER_INT_CS
+			preempt: true
+			isIpv6: true
+			primaryIp: primaryIpv6
+			acceptMode: false
+		}
+	}
+}
+
+/// Deterministic actions emitted by `VrrpFsm` transitions (zero heap allocations).
+pub struct VrrpActions {
+	pub stateChanged: Bool
+	pub newState: VrrpState
+	pub sendAdvert: Bool
+	pub advertPriority: U8
+	pub sendGarpOrNa: Bool
+	pub droppedInvalid: Bool
+}
+
+def VrrpActions {
+	@Inline
+	pub fun None(state: VrrpState) -> VrrpActions {
+		VrrpActions{
+			stateChanged: false
+			newState: state
+			sendAdvert: false
+			advertPriority: 0u8
+			sendGarpOrNa: false
+			droppedInvalid: false
+		}
+	}
+}
+
+/// Computes RFC 5798 §6.1 `Skew_Time` in centiseconds: `((256 - priority) * masterAdverIntCs) / 256`.
+@Inline
+pub fun VrrpSkewTimeCs(masterAdverIntCs: U16, priority: U8) -> I64 {
+	(256 - priority as I64) * masterAdverIntCs as I64 / 256
+}
+
+/// Computes RFC 5798 §6.1 `Master_Down_Interval` in centiseconds: `3 * masterAdverIntCs + Skew_Time`.
+@Inline
+pub fun VrrpMasterDownIntervalCs(masterAdverIntCs: U16, priority: U8) -> I64 {
+	3 * masterAdverIntCs as I64 + VrrpSkewTimeCs(masterAdverIntCs, priority)
+}
+
+/// Compares two network-order IP addresses (`4` bytes if IPv4, `16` bytes if IPv6).
+/// Returns `1` if `a > b`, `-1` if `a < b`, `0` if equal.
+fun ComparePrimaryIp(a: Array[U8, 16], b: Array[U8, 16], isIpv6: Bool) -> I64 {
+	let n: I64 = if isIpv6 { 16 } else { 4 }
+	var i: I64 = 0
+	for i < n {
+		if a[i] > b[i] {
+			return 1
+		}
+		if a[i] < b[i] {
+			return -1
+		}
+		i += 1
+	}
+	0
+}
+
+/// Deterministic Sans-IO RFC 5798 VRRPv3 state machine.
+pub struct VrrpFsm {
+	pub config: VrrpConfig
+	pub state: VrrpState
+	pub masterAdverIntCs: U16
+	pub adverTimerCs: I64
+	pub masterDownTimerCs: I64
+}
+
+def VrrpFsm {
+	/// Creates a validated VRRPv3 state machine starting in `.Initialize`.
+	pub fun New(cfg: VrrpConfig) -> VrrpFsm ! PktError {
+		if cfg.vrid == 0u8 {
+			return .Err(NewPktError(.MalformedOption, "net-pkt: VRRPv3 config VRID must be in 1..255"))
+		}
+		if cfg.priority == 0u8 {
+			return .Err(NewPktError(.MalformedOption, "net-pkt: VRRPv3 config priority must be in 1..255"))
+		}
+		if cfg.adverIntCs == 0u16 || cfg.adverIntCs > VRRP_MAX_ADVER_INT_CS {
+			return .Err(NewPktError(.MalformedOption, "net-pkt: VRRPv3 config adverIntCs must be in 1..4095"))
+		}
+		.Ok(VrrpFsm{
+			config: cfg
+			state: .Initialize
+			masterAdverIntCs: cfg.adverIntCs
+			adverTimerCs: 0
+			masterDownTimerCs: 0
+		})
+	}
+
+	/// RFC 5798 §6.4.1 Startup event: address owner (`priority == 255`) becomes `Master`,
+	/// otherwise enters `Backup` armed with `Master_Down_Interval`.
+	pub fun Startup(var self) -> VrrpActions {
+		if self.state != .Initialize {
+			return VrrpActions.None(self.state)
+		}
+		self.masterAdverIntCs = self.config.adverIntCs
+		if self.config.priority == VRRP_MAX_PRIORITY {
+			self.state = .Master
+			self.adverTimerCs = self.config.adverIntCs as I64
+			self.masterDownTimerCs = 0
+			return VrrpActions{
+				stateChanged: true
+				newState: .Master
+				sendAdvert: true
+				advertPriority: self.config.priority
+				sendGarpOrNa: true
+				droppedInvalid: false
+			}
+		}
+		self.state = .Backup
+		self.adverTimerCs = 0
+		self.masterDownTimerCs = VrrpMasterDownIntervalCs(self.masterAdverIntCs, self.config.priority)
+		VrrpActions{
+			stateChanged: true
+			newState: .Backup
+			sendAdvert: false
+			advertPriority: 0u8
+			sendGarpOrNa: false
+			droppedInvalid: false
+		}
+	}
+
+	/// RFC 5798 §6.4.2 / §6.4.3 Shutdown event: a `Master` emits a priority-0 advertisement
+	/// to trigger rapid backup takeover before transitioning to `.Initialize`.
+	pub fun Shutdown(var self) -> VrrpActions {
+		if self.state == .Initialize {
+			return VrrpActions.None(.Initialize)
+		}
+		let wasMaster = self.state == .Master
+		self.state = .Initialize
+		self.adverTimerCs = 0
+		self.masterDownTimerCs = 0
+		VrrpActions{
+			stateChanged: true
+			newState: .Initialize
+			sendAdvert: wasMaster
+			advertPriority: VRRP_STOP_PRIORITY
+			sendGarpOrNa: false
+			droppedInvalid: false
+		}
+	}
+
+	/// Advances internal timers by `elapsedCs` centiseconds and returns triggered actions.
+	pub fun TickCs(var self, elapsedCs: I64) -> VrrpActions {
+		if elapsedCs <= 0 || self.state == .Initialize {
+			return VrrpActions.None(self.state)
+		}
+		if self.state == .Backup {
+			self.masterDownTimerCs -= elapsedCs
+			if self.masterDownTimerCs <= 0 {
+				self.state = .Master
+				self.masterDownTimerCs = 0
+				self.adverTimerCs = self.config.adverIntCs as I64
+				return VrrpActions{
+					stateChanged: true
+					newState: .Master
+					sendAdvert: true
+					advertPriority: self.config.priority
+					sendGarpOrNa: true
+					droppedInvalid: false
+				}
+			}
+			return VrrpActions.None(.Backup)
+		}
+		// Master state: Adver_Timer expiration sends periodic Advertisement.
+		self.adverTimerCs -= elapsedCs
+		if self.adverTimerCs <= 0 {
+			self.adverTimerCs = self.config.adverIntCs as I64
+			return VrrpActions{
+				stateChanged: false
+				newState: .Master
+				sendAdvert: true
+				advertPriority: self.config.priority
+				sendGarpOrNa: false
+				droppedInvalid: false
+			}
+		}
+		VrrpActions.None(.Master)
+	}
+
+	/// Processes an incoming VRRPv3 Advertisement packet per RFC 5798 §6.4.2 / §6.4.3 / §7.1.
+	/// Rejects packets with `ttlOrHopLimit != 255`, wrong VRID/version/type/family, or zero counts.
+	pub fun OnAdvertisement(var self, pkt: VrrpPacket, senderIp: Array[U8, 16], ttlOrHopLimit: U8) -> VrrpActions {
+		if self.state == .Initialize || ttlOrHopLimit != VRRP_TTL ||
+				pkt.version != VRRP_VERSION_3 || pkt.pktType != VRRP_TYPE_ADVERTISEMENT ||
+				pkt.vrid != self.config.vrid || pkt.isIpv6 != self.config.isIpv6 ||
+				pkt.countIp == 0u8 || pkt.maxAdverIntCs == 0u16 {
+			var act = VrrpActions.None(self.state)
+			act.droppedInvalid = true
+			return act
+		}
+
+		let peerWins = pkt.priority > self.config.priority ||
+			(pkt.priority == self.config.priority &&
+			ComparePrimaryIp(senderIp, self.config.primaryIp, self.config.isIpv6) > 0)
+
+		if self.state == .Backup {
+			if pkt.priority == VRRP_STOP_PRIORITY {
+				self.masterDownTimerCs = VrrpSkewTimeCs(self.masterAdverIntCs, self.config.priority)
+				return VrrpActions.None(.Backup)
+			}
+			if !self.config.preempt || peerWins {
+				self.masterAdverIntCs = pkt.maxAdverIntCs
+				self.masterDownTimerCs = VrrpMasterDownIntervalCs(self.masterAdverIntCs, self.config.priority)
+			}
+			return VrrpActions.None(.Backup)
+		}
+
+		// Master state (RFC 5798 §6.4.3)
+		if pkt.priority == VRRP_STOP_PRIORITY {
+			self.adverTimerCs = self.config.adverIntCs as I64
+			return VrrpActions{
+				stateChanged: false
+				newState: .Master
+				sendAdvert: true
+				advertPriority: self.config.priority
+				sendGarpOrNa: false
+				droppedInvalid: false
+			}
+		}
+		if peerWins {
+			self.state = .Backup
+			self.adverTimerCs = 0
+			self.masterAdverIntCs = pkt.maxAdverIntCs
+			self.masterDownTimerCs = VrrpMasterDownIntervalCs(self.masterAdverIntCs, self.config.priority)
+			return VrrpActions{
+				stateChanged: true
+				newState: .Backup
+				sendAdvert: false
+				advertPriority: 0u8
+				sendGarpOrNa: false
+				droppedInvalid: false
+			}
+		}
+		VrrpActions.None(.Master)
+	}
+}

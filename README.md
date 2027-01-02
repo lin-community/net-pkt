@@ -27,6 +27,12 @@ Designed as the shared L1 wire-protocol foundation for routers, NAT/firewalls, p
 - **Unified Packet Inspector & Flow 5-Tuple (`src/packet.lin`, `src/packet_parse.lin`, `@file:NoGC`)**:
   - `ParseEthernetPacket` and `ParseIpPacket` zero-allocation L2 -> L3 -> L4 dissection.
   - `FlowKey` 5-tuple extraction (`isIpv6`, `protocol`, `srcIp`, `dstIp`, `srcPort`, `dstPort`), `Reverse()`, deterministic 64-bit `FlowHash`, and bidirectional `SymmetricHash` for RSS/NAT/conntrack.
+- **VRRP v3 High-Availability Wire Codec & Sans-IO FSM (`src/vrrp.lin`, `src/vrrp_fsm.lin`, `@file:NoGC`)**:
+  - RFC 5798 VRRP v3 Advertisement encode/decode for IPv4 (`224.0.0.18`, `00:00:5e:00:01:<vrid>`) and IPv6 (`ff02::12`, `00:00:5e:00:02:<vrid>`) with mandatory IPv4/IPv6 pseudo-header checksums (`proto = 112`).
+  - Deterministic zero-GC Sans-IO `VrrpFsm` (`Initialize` / `Backup` / `Master`, RFC 5798 §6.1 `Skew_Time` & `Master_Down_Interval`, preempt mode, priority-0 rapid takeover, primary-IP tie-break, fail-closed `TTL != 255` & malformed packet rejection).
+- **Gratuitous ARP & IPv6 Unsolicited Neighbor Advertisement (`src/garp.lin`, `@file:NoGC`)**:
+  - RFC 5227 zero-allocation `WriteGarpAnnouncementInto`, `WriteGarpReplyInto`, `WriteArpProbeInto`, and `ParseGarpFrame` (`42B` Ethernet II + ARP).
+  - RFC 4861 IPv6 Unsolicited Neighbor Advertisement (`86B` Ethernet II + IPv6 Hop Limit 255 `ff02::1` + ICMPv6 NA with Target Link-Layer Address option & pseudo-header checksum) for IPv6 VIP failover.
 
 ## Usage
 
@@ -34,7 +40,7 @@ Add `net-pkt` to `lin.toml` with a module alias (since Lin module identifiers ca
 
 ```toml
 [dependencies]
-net_pkt = { git = "https://github.com/lin-community/net-pkt", tag = "0.1.3" }
+net_pkt = { git = "https://github.com/lin-community/net-pkt", tag = "0.2.0" }
 ```
 
 ```lin
@@ -54,14 +60,16 @@ fun InspectFrame(wire: Slice[U8]) -> U64 {
 
 ## Benchmarks
 
-Measured with `lin bench --opt speed --time 100ms --samples 3 .` on `aarch64-macos` (`Lin 0.22.0`, `net-pkt 0.1.3`):
+Measured with `lin bench --opt speed --time 100ms --samples 3 .` on `aarch64-macos` (`Lin 0.22.0`, `net-pkt 0.2.0`):
 
-| Benchmark | `0.1.3` Median | Throughput | B/op | allocs/op |
+| Benchmark | `0.2.0` Median | Throughput | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: |
-| `BenchInternetChecksum64KB` | **`16.1 us`** | **`3.79 GB/s`** | `0 B` | `0` |
-| `BenchParseEthIpv4Tcp` | **`284.4 ns`** | **`395.7 MB/s`** | `0 B` | `0` |
-| `BenchBuildEthIpv4Udp` | **`171.7 ns`** | **`588.8 MB/s`** | `0 B` | `0` |
-| `BenchParseIpv6Tcp5Tuple` | **`276.2 ns`** | **`428.2 MB/s`** | `0 B` | `0` |
+| `BenchInternetChecksum64KB` | **`15.1 us`** | **`4.05 GB/s`** | `0 B` | `0` |
+| `BenchParseEthIpv4Tcp` | **`297.1 ns`** | **`378.8 MB/s`** | `0 B` | `0` |
+| `BenchBuildEthIpv4Udp` | **`189.8 ns`** | **`532.5 MB/s`** | `0 B` | `0` |
+| `BenchParseIpv6Tcp5Tuple` | **`289.5 ns`** | **`408.5 MB/s`** | `0 B` | `0` |
+| `BenchVrrpV3Ipv4EncodeParse` | **`250.9 ns`** | **`45.6 MB/s`** | `0 B` | `0` |
+| `BenchGarpAndUnsolicitedNaEncode` | **`289.7 ns`** | **`421.4 MB/s`** | `0 B` | `0` |
 
 ## License
 

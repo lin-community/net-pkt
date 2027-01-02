@@ -1,0 +1,369 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun TestMakeIp16FromV4(a: U8, b: U8, c: U8, d: U8) -> Array[U8, 16] {
+	var out: Array[U8, 16] = Array.Zero()
+	out[0] = a
+	out[1] = b
+	out[2] = c
+	out[3] = d
+	out
+}
+
+@Test
+fun TestVrrpV3Ipv4RoundTripAndChecksum(t: ^testing.Test) {
+	let src = MakeIpv4(10u8, 0u8, 0u8, 2u8)
+	let dst = VrrpIpv4Multicast()
+	t.Equal(dst[0], 224u8)
+	t.Equal(dst[3], 18u8)
+	let vmac = VrrpVirtualMacV4(51u8)
+	t.Equal(vmac[2], 0x5Eu8)
+	t.Equal(vmac[4], 0x01u8)
+	t.Equal(vmac[5], 51u8)
+
+	let vip1 = MakeIpv4(10u8, 0u8, 0u8, 100u8)
+	let vip2 = MakeIpv4(10u8, 0u8, 0u8, 101u8)
+	var pkt = VrrpPacket.AdvertisementV4(51u8, 150u8, 100u16, vip1)
+	match pkt.AddIpv4(vip2) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.message)
+	}
+	t.Equal(pkt.WireLen(), 16)
+
+	let buf = MakeZeroList(32)
+	let written = match WriteVrrpPacketV4(src, dst, pkt, buf.AsSlice(), true) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail(e.message)
+			return
+		}
+	}
+	t.Equal(written, 16)
+	t.Assert(VerifyVrrpChecksumV4(src, dst, buf.AsSlice()[0..written]))
+
+	// Cross-check RFC 5798 pseudo-header checksum against independent reference calculation.
+	let pseudoAndMsg = MakeZeroList(12 + written)
+	let pSl = pseudoAndMsg.AsSlice()
+	pSl[0] = src[0]
+	pSl[1] = src[1]
+	pSl[2] = src[2]
+	pSl[3] = src[3]
+	pSl[4] = dst[0]
+	pSl[5] = dst[1]
+	pSl[6] = dst[2]
+	pSl[7] = dst[3]
+	pSl[8] = 0u8
+	pSl[9] = IP_PROTO_VRRP
+	pSl[10] = 0u8
+	pSl[11] = written as U8
+	var k: I64 = 0
+	for k < written {
+		pSl[12 + k] = buf[k]
+		k += 1
+	}
+	t.Equal(RefInternetChecksum(pSl), 0u16)
+
+	let parsed = match ParseVrrpPacketV4(src, dst, buf.AsSlice()[0..written], true) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.message)
+			return
+		}
+	}
+	t.Equal(parsed.version, 3u8)
+	t.Equal(parsed.pktType, 1u8)
+	t.Equal(parsed.vrid, 51u8)
+	t.Equal(parsed.priority, 150u8)
+	t.Equal(parsed.countIp, 2u8)
+	t.Equal(parsed.maxAdverIntCs, 100u16)
+	t.Equal(parsed.ipv4Addrs[0][3], 100u8)
+	t.Equal(parsed.ipv4Addrs[1][3], 101u8)
+}
+
+@Test
+fun TestVrrpV3Ipv6RoundTripAndFaults(t: ^testing.Test) {
+	let src = MakeIpv6(0xFE80u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 2u16)
+	let dst = VrrpIpv6Multicast()
+	t.Equal(dst[0], 0xFFu8)
+	t.Equal(dst[1], 0x02u8)
+	t.Equal(dst[15], 0x12u8)
+	let vmac6 = VrrpVirtualMacV6(7u8)
+	t.Equal(vmac6[4], 0x02u8)
+	t.Equal(vmac6[5], 7u8)
+
+	let vip = MakeIpv6(0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0x100u16)
+	let pkt = VrrpPacket.AdvertisementV6(7u8, 200u8, 50u16, vip)
+	let buf = MakeZeroList(32)
+	let written = match WriteVrrpPacketV6(src, dst, pkt, buf.AsSlice(), true) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail(e.message)
+			return
+		}
+	}
+	t.Equal(written, 24)
+	t.Assert(VerifyVrrpChecksumV6(src, dst, buf.AsSlice()[0..written]))
+
+	let parsed = match ParseVrrpPacketV6(src, dst, buf.AsSlice()[0..written], true) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.message)
+			return
+		}
+	}
+	t.Assert(parsed.isIpv6)
+	t.Equal(parsed.vrid, 7u8)
+	t.Equal(parsed.ipv6Addrs[0][14], 0x01u8)
+	t.Equal(parsed.ipv6Addrs[0][15], 0x00u8)
+
+	// Fault 1: corrupted byte -> InvalidChecksum
+	let badCsum = MakeZeroList(written)
+	var i: I64 = 0
+	for i < written {
+		badCsum[i] = buf[i]
+		i += 1
+	}
+	badCsum[written - 1] ^= 0x01u8
+	t.Assert(IsErrKind(ParseVrrpPacketV6(src, dst, badCsum.AsSlice(), true), .InvalidChecksum))
+
+	// Fault 2: truncated header -> TruncatedHeader
+	t.Assert(IsErrKind(ParseVrrpPacketV6(src, dst, buf.AsSlice()[0..7], false), .TruncatedHeader))
+
+	// Fault 3: bad version (VRRP v2 = 0x21) -> InvalidVersion
+	let badVer = MakeZeroList(written)
+	i = 0
+	for i < written {
+		badVer[i] = buf[i]
+		i += 1
+	}
+	badVer[0] = 0x21u8
+	t.Assert(IsErrKind(ParseVrrpPacketV6(src, dst, badVer.AsSlice(), false), .InvalidVersion))
+
+	// Fault 4: bad type (0x32) -> UnsupportedProtocol
+	badVer[0] = 0x32u8
+	t.Assert(IsErrKind(ParseVrrpPacketV6(src, dst, badVer.AsSlice(), false), .UnsupportedProtocol))
+
+	// Fault 5: count_ip == 0 -> MalformedOption
+	let zeroCount = MakeZeroList(8)
+	zeroCount[0] = 0x31u8
+	zeroCount[1] = 7u8
+	zeroCount[2] = 100u8
+	zeroCount[3] = 0u8
+	zeroCount[5] = 100u8
+	t.Assert(IsErrKind(ParseVrrpPacketV6(src, dst, zeroCount.AsSlice(), false), .MalformedOption))
+
+	// Fault 6: length mismatch -> InvalidTotalLength
+	t.Assert(IsErrKind(ParseVrrpPacketV6(src, dst, buf.AsSlice()[0..20], false), .InvalidTotalLength))
+}
+
+@Test
+fun TestVrrpFsmOwnerBackupPreemptTieBreakAndShutdown(t: ^testing.Test) {
+	// 1. Address owner (priority 255) transitions directly Initialize -> Master on Startup
+	let ownerIp = MakeIpv4(10u8, 0u8, 0u8, 1u8)
+	var ownerFsm = match VrrpFsm.New(VrrpConfig.DefaultV4(10u8, 255u8, ownerIp)) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail(e.message)
+			return
+		}
+	}
+	let ownerStart = ownerFsm.Startup()
+	t.Assert(ownerStart.stateChanged)
+	t.Assert(ownerStart.newState == .Master)
+	t.Assert(ownerStart.sendAdvert)
+	t.Assert(ownerStart.sendGarpOrNa)
+	t.Equal(ownerStart.advertPriority, 255u8)
+
+	// Periodic Master Advertisement tick
+	let tickMid = ownerFsm.TickCs(50)
+	t.Assert(!tickMid.sendAdvert)
+	let tickFire = ownerFsm.TickCs(50)
+	t.Assert(tickFire.sendAdvert)
+	t.Assert(!tickFire.stateChanged)
+
+	// Priority-0 Shutdown emits shutdown advert and returns to Initialize
+	let stopAct = ownerFsm.Shutdown()
+	t.Assert(stopAct.stateChanged)
+	t.Assert(stopAct.newState == .Initialize)
+	t.Assert(stopAct.sendAdvert)
+	t.Equal(stopAct.advertPriority, 0u8)
+
+	// 2. Non-owner Backup enters Backup, computes exact RFC 5798 Skew_Time & Master_Down_Interval
+	let localIp = MakeIpv4(10u8, 0u8, 0u8, 10u8)
+	var cfg = VrrpConfig.DefaultV4(10u8, 100u8, localIp)
+	cfg.adverIntCs = 100u16
+	cfg.preempt = true
+	var fsm = match VrrpFsm.New(cfg) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail(e.message)
+			return
+		}
+	}
+	let startAct = fsm.Startup()
+	t.Assert(startAct.stateChanged)
+	t.Assert(startAct.newState == .Backup)
+	t.Equal(VrrpSkewTimeCs(100u16, 100u8), 60)
+	t.Equal(VrrpMasterDownIntervalCs(100u16, 100u8), 360)
+	t.Equal(fsm.masterDownTimerCs, 360)
+
+	// Invalid TTL != 255 or wrong VRID must be dropped fail-closed
+	let vip = MakeIpv4(10u8, 0u8, 0u8, 254u8)
+	let peerHi = TestMakeIp16FromV4(10u8, 0u8, 0u8, 20u8)
+	let adv150 = VrrpPacket.AdvertisementV4(10u8, 150u8, 100u16, vip)
+	let badTtl = fsm.OnAdvertisement(adv150, peerHi, 64u8)
+	t.Assert(badTtl.droppedInvalid)
+	let badVrid = fsm.OnAdvertisement(VrrpPacket.AdvertisementV4(99u8, 150u8, 100u16, vip), peerHi, 255u8)
+	t.Assert(badVrid.droppedInvalid)
+
+	// Priority-0 advert from Master shrinks Master_Down_Timer to Skew_Time (60 cs) for fast failover
+	let adv0 = VrrpPacket.AdvertisementV4(10u8, 0u8, 100u16, vip)
+	let fastAct = fsm.OnAdvertisement(adv0, peerHi, 255u8)
+	t.Assert(!fastAct.droppedInvalid)
+	t.Equal(fsm.masterDownTimerCs, 60)
+
+	// Tick 60 cs -> Backup takes over as Master and requests GARP
+	let promo = fsm.TickCs(60)
+	t.Assert(promo.stateChanged)
+	t.Assert(promo.newState == .Master)
+	t.Assert(promo.sendAdvert)
+	t.Assert(promo.sendGarpOrNa)
+
+	// Equal-priority tie-break: lower primary IP peer is ignored; higher primary IP peer forces Master -> Backup
+	let peerLo = TestMakeIp16FromV4(10u8, 0u8, 0u8, 5u8)
+	let advEq = VrrpPacket.AdvertisementV4(10u8, 100u8, 100u16, vip)
+	let stayMaster = fsm.OnAdvertisement(advEq, peerLo, 255u8)
+	t.Assert(!stayMaster.stateChanged)
+	t.Assert(fsm.state == .Master)
+
+	let yieldBackup = fsm.OnAdvertisement(advEq, peerHi, 255u8)
+	t.Assert(yieldBackup.stateChanged)
+	t.Assert(yieldBackup.newState == .Backup)
+	t.Assert(fsm.state == .Backup)
+
+	// Preempt test: while Backup with preempt=true, lower-priority advert does NOT reset timer -> preempts
+	let advLow = VrrpPacket.AdvertisementV4(10u8, 50u8, 100u16, vip)
+	_ = fsm.TickCs(200)
+	let remBefore = fsm.masterDownTimerCs
+	_ = fsm.OnAdvertisement(advLow, peerHi, 255u8)
+	t.Equal(fsm.masterDownTimerCs, remBefore)
+	let preemptPromo = fsm.TickCs(remBefore)
+	t.Assert(preemptPromo.stateChanged)
+	t.Assert(preemptPromo.newState == .Master)
+}
+
+@Test
+fun TestGarpAnnouncementProbeReplyAndFaults(t: ^testing.Test) {
+	let mac = MakeMac(0x00u8, 0x00u8, 0x5Eu8, 0x00u8, 0x01u8, 0x33u8)
+	let vip = MakeIpv4(192u8, 168u8, 10u8, 1u8)
+	let buf = MakeZeroList(64)
+
+	// 1. GARP Announcement
+	let nAnn = match WriteGarpAnnouncementInto(mac, vip, buf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail(e.message)
+			return
+		}
+	}
+	t.Equal(nAnn, GARP_FRAME_LEN)
+	let parsedAnn = match ParseGarpFrame(buf.AsSlice()[0..nAnn]) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail(e.message)
+			return
+		}
+	}
+	t.Assert(parsedAnn.kind == .Announcement)
+	t.Equal(parsedAnn.senderMac[5], 0x33u8)
+	t.Equal(parsedAnn.targetIp[3], 1u8)
+
+	// 2. ARP Probe (RFC 5227 §2.1.1: senderIp == 0.0.0.0)
+	let nProbe = match WriteArpProbeInto(mac, vip, buf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail(e.message)
+			return
+		}
+	}
+	t.Equal(nProbe, GARP_FRAME_LEN)
+	let parsedProbe = match ParseGarpFrame(buf.AsSlice()[0..nProbe]) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail(e.message)
+			return
+		}
+	}
+	t.Assert(parsedProbe.kind == .Probe)
+	t.Equal(parsedProbe.targetIp[0], 192u8)
+
+	// 3. GARP Reply Announcement
+	let nRep = match WriteGarpReplyInto(mac, vip, buf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail(e.message)
+			return
+		}
+	}
+	let parsedRep = match ParseGarpFrame(buf.AsSlice()[0..nRep]) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail(e.message)
+			return
+		}
+	}
+	t.Assert(parsedRep.kind == .ReplyAnnouncement)
+
+	// 4. Faults: unicast Ethernet dst, zero VIP, small buffer, non-gratuitous ARP
+	buf[0] = 0x02u8
+	t.Assert(IsErrKind(ParseGarpFrame(buf.AsSlice()[0..nRep]), .InvalidArp))
+	let zeroIp: Array[U8, 4] = Array.Zero()
+	t.Assert(IsErrKind(WriteGarpAnnouncementInto(mac, zeroIp, buf.AsSlice()), .InvalidArp))
+	t.Assert(IsErrKind(WriteArpProbeInto(mac, vip, buf.AsSlice()[0..20]), .BufferTooSmall))
+}
+
+@Test
+fun TestIpv6UnsolicitedNaRoundTripAndFaults(t: ^testing.Test) {
+	let mac = VrrpVirtualMacV6(12u8)
+	let vip6 = MakeIpv6(0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0x200u16)
+	let buf = MakeZeroList(128)
+
+	let n = match WriteUnsolicitedNaFrameInto(mac, vip6, vip6, true, true, buf.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.message)
+			return
+		}
+	}
+	t.Equal(n, UNSOLICITED_NA_FRAME_LEN)
+
+	let parsed = match ParseUnsolicitedNaFrame(buf.AsSlice()[0..n], true) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.message)
+			return
+		}
+	}
+	t.Assert(parsed.isRouter)
+	t.Assert(parsed.isOverride)
+	t.Assert(!parsed.isSolicited)
+	t.Equal(parsed.targetMac[5], 12u8)
+	t.Equal(parsed.targetIp[14], 0x02u8)
+	t.Equal(parsed.dstIp[0], 0xFFu8)
+	t.Equal(parsed.dstIp[15], 0x01u8)
+
+	// Fault 1: corrupted ICMPv6 payload -> InvalidChecksum
+	buf[n - 1] ^= 0x80u8
+	t.Assert(IsErrKind(ParseUnsolicitedNaFrame(buf.AsSlice()[0..n], true), .InvalidChecksum))
+	buf[n - 1] ^= 0x80u8
+
+	// Fault 2: Solicited flag set (S=1) on unsolicited NA -> MalformedOption
+	buf[ETH_HEADER_LEN + IPV6_HEADER_LEN + 4] |= 0x40u8
+	t.Assert(IsErrKind(ParseUnsolicitedNaFrame(buf.AsSlice()[0..n], false), .MalformedOption))
+	buf[ETH_HEADER_LEN + IPV6_HEADER_LEN + 4] &= 0xBFu8
+
+	// Fault 3: Hop Limit != 255 -> MalformedOption
+	buf[ETH_HEADER_LEN + 7] = 64u8
+	t.Assert(IsErrKind(ParseUnsolicitedNaFrame(buf.AsSlice()[0..n], true), .MalformedOption))
+}

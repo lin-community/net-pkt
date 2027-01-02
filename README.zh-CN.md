@@ -27,6 +27,12 @@
 - **统一包检查器与五元组流哈希（`src/packet.lin`、`src/packet_parse.lin`，`@file:NoGC`）**：
   - `ParseEthernetPacket` 与 `ParseIpPacket` 零分配完成 L2 -> L3 -> L4 联合解析。
   - 提取 `FlowKey` 五元组，支持 `Reverse()`、确定性 64 位 `FlowHash` 与双向一致的 `SymmetricHash`（适用于 RSS / NAT / 连接跟踪）。
+- **VRRP v3 高可用线格式编解码与 Sans-IO 状态机（`src/vrrp.lin`、`src/vrrp_fsm.lin`，`@file:NoGC`）**：
+  - RFC 5798 VRRP v3 通告编解码，支持 IPv4（`224.0.0.18`、`00:00:5e:00:01:<vrid>`）与 IPv6（`ff02::12`、`00:00:5e:00:02:<vrid>`）及强制伪首部校验和（`proto = 112`）。
+  - 零 GC 确定性 Sans-IO `VrrpFsm`（`Initialize` / `Backup` / `Master`、RFC 5798 §6.1 `Skew_Time` 与 `Master_Down_Interval`、抢占模式、优先级 0 快速切换、主 IP 平局裁决及 `TTL != 255` 畸形包 fail-closed 拦截）。
+- **免费 ARP（GARP）与 IPv6 无请求邻居通告（`src/garp.lin`，`@file:NoGC`）**：
+  - RFC 5227 零分配 `WriteGarpAnnouncementInto`、`WriteGarpReplyInto`、`WriteArpProbeInto` 与 `ParseGarpFrame`（42 字节 Ethernet II + ARP）。
+  - RFC 4861 IPv6 无请求邻居通告（86 字节 Ethernet II + IPv6 Hop Limit 255 `ff02::1` + 含目标链路层地址选项与伪首部校验和的 ICMPv6 NA），支撑 IPv6 VIP 漂移。
 
 ## 使用示例
 
@@ -34,7 +40,7 @@
 
 ```toml
 [dependencies]
-net_pkt = { git = "https://github.com/lin-community/net-pkt", tag = "0.1.3" }
+net_pkt = { git = "https://github.com/lin-community/net-pkt", tag = "0.2.0" }
 ```
 
 ```lin
@@ -54,14 +60,16 @@ fun InspectFrame(wire: Slice[U8]) -> U64 {
 
 ## 基准测试
 
-在 `aarch64-macos`（`Lin 0.22.0`，`net-pkt 0.1.3`）下运行 `lin bench --opt speed --time 100ms --samples 3 .` 实测结果：
+在 `aarch64-macos`（`Lin 0.22.0`，`net-pkt 0.2.0`）下运行 `lin bench --opt speed --time 100ms --samples 3 .` 实测结果：
 
-| Benchmark | `0.1.3` 中位数 | 吞吐量 | B/op | allocs/op |
+| Benchmark | `0.2.0` 中位数 | 吞吐量 | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: |
-| `BenchInternetChecksum64KB` | **`16.1 us`** | **`3.79 GB/s`** | `0 B` | `0` |
-| `BenchParseEthIpv4Tcp` | **`284.4 ns`** | **`395.7 MB/s`** | `0 B` | `0` |
-| `BenchBuildEthIpv4Udp` | **`171.7 ns`** | **`588.8 MB/s`** | `0 B` | `0` |
-| `BenchParseIpv6Tcp5Tuple` | **`276.2 ns`** | **`428.2 MB/s`** | `0 B` | `0` |
+| `BenchInternetChecksum64KB` | **`15.1 us`** | **`4.05 GB/s`** | `0 B` | `0` |
+| `BenchParseEthIpv4Tcp` | **`297.1 ns`** | **`378.8 MB/s`** | `0 B` | `0` |
+| `BenchBuildEthIpv4Udp` | **`189.8 ns`** | **`532.5 MB/s`** | `0 B` | `0` |
+| `BenchParseIpv6Tcp5Tuple` | **`289.5 ns`** | **`408.5 MB/s`** | `0 B` | `0` |
+| `BenchVrrpV3Ipv4EncodeParse` | **`250.9 ns`** | **`45.6 MB/s`** | `0 B` | `0` |
+| `BenchGarpAndUnsolicitedNaEncode` | **`289.7 ns`** | **`421.4 MB/s`** | `0 B` | `0` |
 
 ## 许可证
 

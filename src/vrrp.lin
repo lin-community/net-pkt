@@ -1,0 +1,412 @@
+//! RFC 5798 Virtual Router Redundancy Protocol Version 3 (VRRPv3) for IPv4 and IPv6.
+//! Zero-GC (`@file:NoGC`), 100% safe pure Lin wire codec and deterministic Sans-IO state machine.
+@file:NoGC
+
+/// IP protocol number for VRRP (RFC 5798, protocol 112).
+pub const IP_PROTO_VRRP: U8 = 112u8
+
+/// VRRP protocol version 3.
+pub const VRRP_VERSION_3: U8 = 3u8
+
+/// VRRP packet type: Advertisement (1).
+pub const VRRP_TYPE_ADVERTISEMENT: U8 = 1u8
+
+/// Fixed VRRPv3 header size in bytes (excluding variable virtual IP list).
+pub const VRRP_HEADER_LEN: I64 = 8
+
+/// Required IPv4 TTL and IPv6 Hop Limit for VRRPv3 packets (RFC 5798 §5.1.1.3 / §5.1.2.3).
+pub const VRRP_TTL: U8 = 255u8
+
+/// VRRP priority for an IP address owner (255).
+pub const VRRP_MAX_PRIORITY: U8 = 255u8
+
+/// VRRP default backup router priority (100).
+pub const VRRP_DEFAULT_PRIORITY: U8 = 100u8
+
+/// VRRP priority indicating the Master is shutting down (0).
+pub const VRRP_STOP_PRIORITY: U8 = 0u8
+
+/// Maximum 12-bit Maximum Advertisement Interval in centiseconds (4095 cs = 40.95s).
+pub const VRRP_MAX_ADVER_INT_CS: U16 = 4095u16
+
+/// Default Advertisement Interval in centiseconds (100 cs = 1.00s).
+pub const VRRP_DEFAULT_ADVER_INT_CS: U16 = 100u16
+
+/// Maximum virtual IP addresses stored inline in zero-GC `VrrpPacket`.
+pub const VRRP_MAX_ADDRS: I64 = 16
+
+/// Returns the RFC 5798 IPv4 VRRP multicast address (`224.0.0.18`).
+@Inline
+pub fun VrrpIpv4Multicast() -> Array[U8, 4] {
+	var a: Array[U8, 4] = Array.Zero()
+	a[0] = 224u8
+	a[1] = 0u8
+	a[2] = 0u8
+	a[3] = 18u8
+	a
+}
+
+/// Returns the RFC 5798 IPv6 VRRP link-local multicast address (`ff02::12`).
+@Inline
+pub fun VrrpIpv6Multicast() -> Array[U8, 16] {
+	var a: Array[U8, 16] = Array.Zero()
+	a[0] = 0xFFu8
+	a[1] = 0x02u8
+	a[15] = 0x12u8
+	a
+}
+
+/// Returns the RFC 5798 §7.3 IPv4 virtual router MAC (`00:00:5e:00:01:<vrid>`).
+@Inline
+pub fun VrrpVirtualMacV4(vrid: U8) -> Array[U8, 6] {
+	var m: Array[U8, 6] = Array.Zero()
+	m[2] = 0x5Eu8
+	m[4] = 0x01u8
+	m[5] = vrid
+	m
+}
+
+/// Returns the RFC 5798 §7.3 IPv6 virtual router MAC (`00:00:5e:00:02:<vrid>`).
+@Inline
+pub fun VrrpVirtualMacV6(vrid: U8) -> Array[U8, 6] {
+	var m: Array[U8, 6] = Array.Zero()
+	m[2] = 0x5Eu8
+	m[4] = 0x02u8
+	m[5] = vrid
+	m
+}
+
+/// Parsed or constructed RFC 5798 VRRPv3 Advertisement packet (zero heap allocations).
+pub struct VrrpPacket {
+	pub version: U8
+	pub pktType: U8
+	pub vrid: U8
+	pub priority: U8
+	pub countIp: U8
+	pub maxAdverIntCs: U16
+	pub checksum: U16
+	pub isIpv6: Bool
+	pub ipv4Addrs: Array[Array[U8, 4], 16]
+	pub ipv6Addrs: Array[Array[U8, 16], 16]
+}
+
+def VrrpPacket {
+	/// Returns a zero-initialized `VrrpPacket`.
+	@Inline
+	pub fun Zero() -> VrrpPacket {
+		VrrpPacket{
+			version: VRRP_VERSION_3
+			pktType: VRRP_TYPE_ADVERTISEMENT
+			vrid: 0u8
+			priority: 0u8
+			countIp: 0u8
+			maxAdverIntCs: VRRP_DEFAULT_ADVER_INT_CS
+			checksum: 0u16
+			isIpv6: false
+			ipv4Addrs: Array.Zero()
+			ipv6Addrs: Array.Zero()
+		}
+	}
+
+	/// Constructs a single-VIP IPv4 VRRPv3 Advertisement packet.
+	pub fun AdvertisementV4(vrid: U8, priority: U8, maxAdverIntCs: U16, vip: Array[U8, 4]) -> VrrpPacket {
+		var p = VrrpPacket.Zero()
+		p.vrid = vrid
+		p.priority = priority
+		p.countIp = 1u8
+		p.maxAdverIntCs = maxAdverIntCs
+		p.isIpv6 = false
+		p.ipv4Addrs[0] = vip
+		p
+	}
+
+	/// Constructs a single-VIP IPv6 VRRPv3 Advertisement packet.
+	pub fun AdvertisementV6(vrid: U8, priority: U8, maxAdverIntCs: U16, vip: Array[U8, 16]) -> VrrpPacket {
+		var p = VrrpPacket.Zero()
+		p.vrid = vrid
+		p.priority = priority
+		p.countIp = 1u8
+		p.maxAdverIntCs = maxAdverIntCs
+		p.isIpv6 = true
+		p.ipv6Addrs[0] = vip
+		p
+	}
+
+	/// Appends an IPv4 virtual address to an IPv4 VRRPv3 packet.
+	pub fun AddIpv4(var self, addr: Array[U8, 4]) -> Unit ! PktError {
+		if self.isIpv6 {
+			return .Err(NewPktError(.UnsupportedProtocol, "net-pkt: cannot add IPv4 VIP to IPv6 VRRPv3 packet"))
+		}
+		let idx = self.countIp as I64
+		if idx >= VRRP_MAX_ADDRS {
+			return .Err(NewPktError(.PayloadTooLarge, "net-pkt: VRRPv3 virtual IP count exceeds VRRP_MAX_ADDRS"))
+		}
+		self.ipv4Addrs[idx] = addr
+		self.countIp = (idx + 1) as U8
+		.Ok(.())
+	}
+
+	/// Appends an IPv6 virtual address to an IPv6 VRRPv3 packet.
+	pub fun AddIpv6(var self, addr: Array[U8, 16]) -> Unit ! PktError {
+		if !self.isIpv6 {
+			return .Err(NewPktError(.UnsupportedProtocol, "net-pkt: cannot add IPv6 VIP to IPv4 VRRPv3 packet"))
+		}
+		let idx = self.countIp as I64
+		if idx >= VRRP_MAX_ADDRS {
+			return .Err(NewPktError(.PayloadTooLarge, "net-pkt: VRRPv3 virtual IP count exceeds VRRP_MAX_ADDRS"))
+		}
+		self.ipv6Addrs[idx] = addr
+		self.countIp = (idx + 1) as U8
+		.Ok(.())
+	}
+
+	/// Returns the wire length in bytes (`8 + countIp * (16 if isIpv6 else 4)`).
+	@Inline
+	pub fun WireLen(self) -> I64 {
+		let perAddr: I64 = if self.isIpv6 { 16 } else { 4 }
+		VRRP_HEADER_LEN + self.countIp as I64 * perAddr
+	}
+}
+
+/// Computes the RFC 5798 §5.2.8 VRRPv3 checksum over IPv4 pseudo-header (`proto = 112`) and `vrrpMsg`,
+/// ignoring the embedded checksum at bytes `[6..8]`.
+pub fun VrrpChecksumV4(src: Array[U8, 4], dst: Array[U8, 4], vrrpMsg: Slice[U8]) -> U16 {
+	let n = vrrpMsg.Len()
+	if n < VRRP_HEADER_LEN || n > 65535 {
+		return 0u16
+	}
+	let pseudo = Ipv4PseudoHeaderSum(src, dst, IP_PROTO_VRRP, n as U16)
+	FinishChecksum(AddWithZeroedField(pseudo, vrrpMsg, 6))
+}
+
+/// Verifies the RFC 5798 §5.2.8 VRRPv3 checksum for an IPv4 VRRPv3 message.
+pub fun VerifyVrrpChecksumV4(src: Array[U8, 4], dst: Array[U8, 4], vrrpMsg: Slice[U8]) -> Bool {
+	let n = vrrpMsg.Len()
+	if n < VRRP_HEADER_LEN || n > 65535 {
+		return false
+	}
+	let pseudo = Ipv4PseudoHeaderSum(src, dst, IP_PROTO_VRRP, n as U16)
+	FinishChecksum(InternetChecksumAdd(pseudo, vrrpMsg)) == 0u16
+}
+
+/// Computes the RFC 5798 §5.2.8 VRRPv3 checksum over IPv6 pseudo-header (`nextHeader = 112`) and `vrrpMsg`,
+/// ignoring the embedded checksum at bytes `[6..8]`.
+pub fun VrrpChecksumV6(src: Array[U8, 16], dst: Array[U8, 16], vrrpMsg: Slice[U8]) -> U16 {
+	let n = vrrpMsg.Len()
+	if n < VRRP_HEADER_LEN || n > 65535 {
+		return 0u16
+	}
+	let pseudo = Ipv6PseudoHeaderSum(src, dst, IP_PROTO_VRRP, n as U32)
+	FinishChecksum(AddWithZeroedField(pseudo, vrrpMsg, 6))
+}
+
+/// Verifies the RFC 5798 §5.2.8 VRRPv3 checksum for an IPv6 VRRPv3 message.
+pub fun VerifyVrrpChecksumV6(src: Array[U8, 16], dst: Array[U8, 16], vrrpMsg: Slice[U8]) -> Bool {
+	let n = vrrpMsg.Len()
+	if n < VRRP_HEADER_LEN || n > 65535 {
+		return false
+	}
+	let pseudo = Ipv6PseudoHeaderSum(src, dst, IP_PROTO_VRRP, n as U32)
+	FinishChecksum(InternetChecksumAdd(pseudo, vrrpMsg)) == 0u16
+}
+
+fun ValidateVrrpFields(pkt: VrrpPacket, expectIpv6: Bool) -> Unit ! PktError {
+	if pkt.isIpv6 != expectIpv6 {
+		return .Err(NewPktError(.UnsupportedProtocol, "net-pkt: VRRPv3 address family mismatch"))
+	}
+	if pkt.version != VRRP_VERSION_3 {
+		return .Err(NewPktError(.InvalidVersion, "net-pkt: VRRP version must be 3"))
+	}
+	if pkt.pktType != VRRP_TYPE_ADVERTISEMENT {
+		return .Err(NewPktError(.UnsupportedProtocol, "net-pkt: unsupported VRRPv3 packet type"))
+	}
+	if pkt.vrid == 0u8 {
+		return .Err(NewPktError(.MalformedOption, "net-pkt: VRRPv3 VRID must be in 1..255"))
+	}
+	let cnt = pkt.countIp as I64
+	if cnt <= 0 || cnt > VRRP_MAX_ADDRS {
+		return .Err(NewPktError(.MalformedOption, "net-pkt: VRRPv3 count_ip must be in 1..16"))
+	}
+	if pkt.maxAdverIntCs == 0u16 || pkt.maxAdverIntCs > VRRP_MAX_ADVER_INT_CS {
+		return .Err(NewPktError(.MalformedOption, "net-pkt: VRRPv3 max_adver_int must be in 1..4095"))
+	}
+	.Ok(.())
+}
+
+/// Encodes an IPv4 VRRPv3 Advertisement into `dstBuf`, optionally computing the RFC 5798 pseudo-header checksum.
+pub fun WriteVrrpPacketV4(
+	src: Array[U8, 4],
+	dst: Array[U8, 4],
+	pkt: VrrpPacket,
+	dstBuf: Slice[U8],
+	computeChecksum: Bool,
+) -> I64 ! PktError {
+	try ValidateVrrpFields(pkt, false)
+	let totalLen = pkt.WireLen()
+	if !HasBytes(dstBuf.Len(), 0, totalLen) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for IPv4 VRRPv3 packet"))
+	}
+	dstBuf[0] = ((pkt.version & 0x0Fu8) << 4u8) | (pkt.pktType & 0x0Fu8)
+	dstBuf[1] = pkt.vrid
+	dstBuf[2] = pkt.priority
+	dstBuf[3] = pkt.countIp
+	PutU16Be(dstBuf, 4, pkt.maxAdverIntCs & 0x0FFFu16)
+	PutU16Be(dstBuf, 6, if computeChecksum { 0u16 } else { pkt.checksum })
+
+	var i: I64 = 0
+	let cnt = pkt.countIp as I64
+	for i < cnt {
+		let off = VRRP_HEADER_LEN + i * 4
+		let addr = pkt.ipv4Addrs[i]
+		dstBuf[off] = addr[0]
+		dstBuf[off + 1] = addr[1]
+		dstBuf[off + 2] = addr[2]
+		dstBuf[off + 3] = addr[3]
+		i += 1
+	}
+	if computeChecksum {
+		let csum = VrrpChecksumV4(src, dst, dstBuf[0..totalLen])
+		PutU16Be(dstBuf, 6, csum)
+	}
+	.Ok(totalLen)
+}
+
+/// Encodes an IPv6 VRRPv3 Advertisement into `dstBuf`, optionally computing the RFC 5798 pseudo-header checksum.
+pub fun WriteVrrpPacketV6(
+	src: Array[U8, 16],
+	dst: Array[U8, 16],
+	pkt: VrrpPacket,
+	dstBuf: Slice[U8],
+	computeChecksum: Bool,
+) -> I64 ! PktError {
+	try ValidateVrrpFields(pkt, true)
+	let totalLen = pkt.WireLen()
+	if !HasBytes(dstBuf.Len(), 0, totalLen) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for IPv6 VRRPv3 packet"))
+	}
+	dstBuf[0] = ((pkt.version & 0x0Fu8) << 4u8) | (pkt.pktType & 0x0Fu8)
+	dstBuf[1] = pkt.vrid
+	dstBuf[2] = pkt.priority
+	dstBuf[3] = pkt.countIp
+	PutU16Be(dstBuf, 4, pkt.maxAdverIntCs & 0x0FFFu16)
+	PutU16Be(dstBuf, 6, if computeChecksum { 0u16 } else { pkt.checksum })
+
+	var i: I64 = 0
+	let cnt = pkt.countIp as I64
+	for i < cnt {
+		let off = VRRP_HEADER_LEN + i * 16
+		let addr = pkt.ipv6Addrs[i]
+		var j: I64 = 0
+		for j < 16 {
+			dstBuf[off + j] = addr[j]
+			j += 1
+		}
+		i += 1
+	}
+	if computeChecksum {
+		let csum = VrrpChecksumV6(src, dst, dstBuf[0..totalLen])
+		PutU16Be(dstBuf, 6, csum)
+	}
+	.Ok(totalLen)
+}
+
+fun ParseVrrpHeaderCommon(buf: Slice[U8], isIpv6: Bool) -> VrrpPacket ! PktError {
+	let n = buf.Len()
+	if !HasBytes(n, 0, VRRP_HEADER_LEN) {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated VRRPv3 header (< 8 bytes)"))
+	}
+	let ver = (buf[0] >> 4u8) & 0x0Fu8
+	let ptype = buf[0] & 0x0Fu8
+	if ver != VRRP_VERSION_3 {
+		return .Err(NewPktError(.InvalidVersion, "net-pkt: invalid VRRP version (expected 3)"))
+	}
+	if ptype != VRRP_TYPE_ADVERTISEMENT {
+		return .Err(NewPktError(.UnsupportedProtocol, "net-pkt: unsupported VRRPv3 packet type"))
+	}
+	let vrid = buf[1]
+	let priority = buf[2]
+	let countIp = buf[3]
+	let maxAdver = GetU16Be(buf, 4) & 0x0FFFu16
+	let csum = GetU16Be(buf, 6)
+
+	if vrid == 0u8 {
+		return .Err(NewPktError(.MalformedOption, "net-pkt: VRRPv3 VRID cannot be 0"))
+	}
+	let cnt = countIp as I64
+	if cnt <= 0 || cnt > VRRP_MAX_ADDRS {
+		return .Err(NewPktError(.MalformedOption, "net-pkt: VRRPv3 count_ip out of range (1..16)"))
+	}
+	if maxAdver == 0u16 {
+		return .Err(NewPktError(.MalformedOption, "net-pkt: VRRPv3 max_adver_int cannot be 0"))
+	}
+	let perAddr: I64 = if isIpv6 { 16 } else { 4 }
+	let expectLen = VRRP_HEADER_LEN + cnt * perAddr
+	if n != expectLen {
+		return .Err(NewPktError(.InvalidTotalLength, "net-pkt: VRRPv3 packet length mismatch for count_ip"))
+	}
+
+	var pkt = VrrpPacket.Zero()
+	pkt.version = ver
+	pkt.pktType = ptype
+	pkt.vrid = vrid
+	pkt.priority = priority
+	pkt.countIp = countIp
+	pkt.maxAdverIntCs = maxAdver
+	pkt.checksum = csum
+	pkt.isIpv6 = isIpv6
+
+	var i: I64 = 0
+	if isIpv6 {
+		for i < cnt {
+			let off = VRRP_HEADER_LEN + i * 16
+			var addr: Array[U8, 16] = Array.Zero()
+			var j: I64 = 0
+			for j < 16 {
+				addr[j] = buf[off + j]
+				j += 1
+			}
+			pkt.ipv6Addrs[i] = addr
+			i += 1
+		}
+	} else {
+		for i < cnt {
+			let off = VRRP_HEADER_LEN + i * 4
+			var addr: Array[U8, 4] = Array.Zero()
+			addr[0] = buf[off]
+			addr[1] = buf[off + 1]
+			addr[2] = buf[off + 2]
+			addr[3] = buf[off + 3]
+			pkt.ipv4Addrs[i] = addr
+			i += 1
+		}
+	}
+	.Ok(pkt)
+}
+
+/// Parses and validates an IPv4 VRRPv3 Advertisement packet (fail-closed on bad checksum or fields).
+pub fun ParseVrrpPacketV4(
+	src: Array[U8, 4],
+	dst: Array[U8, 4],
+	buf: Slice[U8],
+	verifyChecksum: Bool,
+) -> VrrpPacket ! PktError {
+	let pkt = try ParseVrrpHeaderCommon(buf, false)
+	if verifyChecksum && !VerifyVrrpChecksumV4(src, dst, buf) {
+		return .Err(NewPktError(.InvalidChecksum, "net-pkt: invalid IPv4 VRRPv3 checksum"))
+	}
+	.Ok(pkt)
+}
+
+/// Parses and validates an IPv6 VRRPv3 Advertisement packet (fail-closed on bad checksum or fields).
+pub fun ParseVrrpPacketV6(
+	src: Array[U8, 16],
+	dst: Array[U8, 16],
+	buf: Slice[U8],
+	verifyChecksum: Bool,
+) -> VrrpPacket ! PktError {
+	let pkt = try ParseVrrpHeaderCommon(buf, true)
+	if verifyChecksum && !VerifyVrrpChecksumV6(src, dst, buf) {
+		return .Err(NewPktError(.InvalidChecksum, "net-pkt: invalid IPv6 VRRPv3 checksum"))
+	}
+	.Ok(pkt)
+}

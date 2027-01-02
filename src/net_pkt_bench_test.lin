@@ -180,3 +180,48 @@ fun BenchParseIpv6Tcp5Tuple(b: ^testing.Bench) {
 		b.Keep(pkt.FlowHash())
 	}
 }
+
+@Bench
+fun BenchVrrpV3Ipv4EncodeParse(b: ^testing.Bench) {
+	let src = MakeIpv4(10u8, 0u8, 0u8, 2u8)
+	let dst = VrrpIpv4Multicast()
+	let vip = MakeIpv4(10u8, 0u8, 0u8, 100u8)
+	let pkt = VrrpPacket.AdvertisementV4(51u8, 150u8, 100u16, vip)
+	let buf = BenchZeroBytes(32)
+	let sl = buf.AsSlice()
+	b.SetBytes(12)
+	b.Iter { =>
+		let n = match WriteVrrpPacketV4(src, dst, pkt, sl, true) {
+			.Ok(v) => v
+			.Err(_) => panic "vrrp encode failed"
+		}
+		let parsed = match ParseVrrpPacketV4(src, dst, sl[0..n], true) {
+			.Ok(p) => p
+			.Err(_) => panic "vrrp parse failed"
+		}
+		b.Keep(parsed.checksum)
+	}
+}
+
+@Bench
+fun BenchGarpAndUnsolicitedNaEncode(b: ^testing.Bench) {
+	let mac = VrrpVirtualMacV4(51u8)
+	let vip4 = MakeIpv4(192u8, 168u8, 10u8, 1u8)
+	let vip6 = MakeIpv6(0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0x100u16)
+	let garpBuf = BenchZeroBytes(64)
+	let naBuf = BenchZeroBytes(128)
+	let gSl = garpBuf.AsSlice()
+	let nSl = naBuf.AsSlice()
+	b.SetBytes(GARP_FRAME_LEN + UNSOLICITED_NA_FRAME_LEN)
+	b.Iter { =>
+		let n1 = match WriteGarpAnnouncementInto(mac, vip4, gSl) {
+			.Ok(v) => v
+			.Err(_) => panic "garp failed"
+		}
+		let n2 = match WriteUnsolicitedNaFrameInto(mac, vip6, vip6, true, true, nSl) {
+			.Ok(v) => v
+			.Err(_) => panic "na failed"
+		}
+		b.Keep(n1 + n2)
+	}
+}

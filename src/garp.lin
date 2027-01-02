@@ -1,0 +1,418 @@
+//! RFC 5227 Gratuitous ARP (Announcement & Probe) and RFC 4861 IPv6 Unsolicited
+//! Neighbor Advertisement (VIP failover) zero-GC (`@file:NoGC`) frame codecs.
+@file:NoGC
+
+/// Fixed Ethernet II + ARP frame size for IPv4 Gratuitous ARP (14B + 28B = 42B).
+pub const GARP_FRAME_LEN: I64 = 42
+
+/// ICMPv6 Neighbor Advertisement Router flag (bit 31, `0x8000_0000`).
+pub const ICMPV6_NA_FLAG_ROUTER: U32 = 0x80000000u32
+
+/// ICMPv6 Neighbor Advertisement Solicited flag (bit 30, `0x4000_0000`; must be 0 for unsolicited).
+pub const ICMPV6_NA_FLAG_SOLICITED: U32 = 0x40000000u32
+
+/// ICMPv6 Neighbor Advertisement Override flag (bit 29, `0x2000_0000`).
+pub const ICMPV6_NA_FLAG_OVERRIDE: U32 = 0x20000000u32
+
+/// RFC 4861 NDP Option Type 2: Target Link-Layer Address.
+pub const NDP_OPT_TARGET_LINK_ADDR: U8 = 2u8
+
+/// Fixed length of an ICMPv6 Neighbor Advertisement with Target Link-Layer Address option (24B + 8B = 32B).
+pub const ICMPV6_NA_WITH_TLLA_LEN: I64 = 32
+
+/// Fixed Ethernet II + IPv6 + ICMPv6 Unsolicited NA frame size (14B + 40B + 32B = 86B).
+pub const UNSOLICITED_NA_FRAME_LEN: I64 = 86
+
+/// Required IPv6 Hop Limit for RFC 4861 Neighbor Discovery packets (255).
+pub const NDP_HOP_LIMIT: U8 = 255u8
+
+/// Returns the Ethernet broadcast MAC address (`ff:ff:ff:ff:ff:ff`).
+@Inline
+pub fun EthernetBroadcastMac() -> Array[U8, 6] {
+	var m: Array[U8, 6] = Array.Zero()
+	m[0] = 0xFFu8
+	m[1] = 0xFFu8
+	m[2] = 0xFFu8
+	m[3] = 0xFFu8
+	m[4] = 0xFFu8
+	m[5] = 0xFFu8
+	m
+}
+
+/// Returns the RFC 4291 IPv6 All-Nodes link-local multicast address (`ff02::1`).
+@Inline
+pub fun Ipv6AllNodesMulticast() -> Array[U8, 16] {
+	var a: Array[U8, 16] = Array.Zero()
+	a[0] = 0xFFu8
+	a[1] = 0x02u8
+	a[15] = 0x01u8
+	a
+}
+
+/// Returns the RFC 2464 Ethernet multicast MAC for `ff02::1` (`33:33:00:00:00:01`).
+@Inline
+pub fun Ipv6AllNodesMulticastMac() -> Array[U8, 6] {
+	var m: Array[U8, 6] = Array.Zero()
+	m[0] = 0x33u8
+	m[1] = 0x33u8
+	m[5] = 0x01u8
+	m
+}
+
+/// Classification of RFC 5227 Gratuitous ARP frames.
+pub enum GarpKind {
+	Announcement
+	Probe
+	ReplyAnnouncement
+}
+
+def GarpKind: Eq, ToString {
+	pub fun Eq(self, other: GarpKind) -> Bool {
+		match self {
+			.Announcement => match other {
+				.Announcement => true
+				_ => false
+			}
+			.Probe => match other {
+				.Probe => true
+				_ => false
+			}
+			.ReplyAnnouncement => match other {
+				.ReplyAnnouncement => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Announcement => "announcement"
+			.Probe => "probe"
+			.ReplyAnnouncement => "reply_announcement"
+		}
+	}
+}
+
+/// Parsed RFC 5227 Gratuitous ARP Ethernet + ARP frame.
+pub struct GarpFrame {
+	pub kind: GarpKind
+	pub senderMac: Array[U8, 6]
+	pub targetIp: Array[U8, 4]
+	pub dstMac: Array[U8, 6]
+}
+
+@Inline
+fun IsZeroIpv4(ip: Array[U8, 4]) -> Bool {
+	ip[0] == 0u8 && ip[1] == 0u8 && ip[2] == 0u8 && ip[3] == 0u8
+}
+
+@Inline
+fun GarpIpv4Eq(a: Array[U8, 4], b: Array[U8, 4]) -> Bool {
+	a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+@Inline
+fun IsBroadcastMac(m: Array[U8, 6]) -> Bool {
+	m[0] == 0xFFu8 && m[1] == 0xFFu8 && m[2] == 0xFFu8 && m[3] == 0xFFu8 && m[4] == 0xFFu8 && m[5] == 0xFFu8
+}
+
+/// Encodes an RFC 5227 §2.3 Gratuitous ARP Announcement (Ethernet II + ARP Request, `SPA == TPA == ip`)
+/// into `dst` without heap allocations. Returns `42`.
+pub fun WriteGarpAnnouncementInto(senderMac: Array[U8, 6], ip: Array[U8, 4], dst: Slice[U8]) -> I64 ! PktError {
+	if IsZeroIpv4(ip) {
+		return .Err(NewPktError(.InvalidArp, "net-pkt: GARP announcement IP cannot be 0.0.0.0"))
+	}
+	if !HasBytes(dst.Len(), 0, GARP_FRAME_LEN) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for GARP frame (< 42 bytes)"))
+	}
+	let eth = EthernetHeader{
+		dstMac: EthernetBroadcastMac()
+		srcMac: senderMac
+		vlanCount: 0u8
+		outerVlan: VlanTag.Zero()
+		innerVlan: VlanTag.Zero()
+		etherType: ETHER_TYPE_ARP
+		headerLen: ETH_HEADER_LEN
+	}
+	let l2 = try WriteEthernetHeader(eth, dst)
+	let arp = ArpPacket.Request(senderMac, ip, ip)
+	let l3 = try WriteArpPacket(arp, dst[l2..dst.Len()])
+	.Ok(l2 + l3)
+}
+
+/// Encodes a Gratuitous ARP Reply Announcement (Ethernet II + ARP Reply, `SPA == TPA == ip`,
+/// `SHA == THA == senderMac`) into `dst` without heap allocations. Returns `42`.
+pub fun WriteGarpReplyInto(senderMac: Array[U8, 6], ip: Array[U8, 4], dst: Slice[U8]) -> I64 ! PktError {
+	if IsZeroIpv4(ip) {
+		return .Err(NewPktError(.InvalidArp, "net-pkt: GARP reply IP cannot be 0.0.0.0"))
+	}
+	if !HasBytes(dst.Len(), 0, GARP_FRAME_LEN) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for GARP reply (< 42 bytes)"))
+	}
+	let eth = EthernetHeader{
+		dstMac: EthernetBroadcastMac()
+		srcMac: senderMac
+		vlanCount: 0u8
+		outerVlan: VlanTag.Zero()
+		innerVlan: VlanTag.Zero()
+		etherType: ETHER_TYPE_ARP
+		headerLen: ETH_HEADER_LEN
+	}
+	let l2 = try WriteEthernetHeader(eth, dst)
+	let arp = ArpPacket.Reply(senderMac, ip, senderMac, ip)
+	let l3 = try WriteArpPacket(arp, dst[l2..dst.Len()])
+	.Ok(l2 + l3)
+}
+
+/// Encodes an RFC 5227 §2.1.1 ARP Probe (Ethernet II + ARP Request, `SPA == 0.0.0.0`, `TPA == targetIp`)
+/// into `dst` without heap allocations. Returns `42`.
+pub fun WriteArpProbeInto(senderMac: Array[U8, 6], targetIp: Array[U8, 4], dst: Slice[U8]) -> I64 ! PktError {
+	if IsZeroIpv4(targetIp) {
+		return .Err(NewPktError(.InvalidArp, "net-pkt: ARP probe target IP cannot be 0.0.0.0"))
+	}
+	if !HasBytes(dst.Len(), 0, GARP_FRAME_LEN) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for ARP probe (< 42 bytes)"))
+	}
+	let eth = EthernetHeader{
+		dstMac: EthernetBroadcastMac()
+		srcMac: senderMac
+		vlanCount: 0u8
+		outerVlan: VlanTag.Zero()
+		innerVlan: VlanTag.Zero()
+		etherType: ETHER_TYPE_ARP
+		headerLen: ETH_HEADER_LEN
+	}
+	let l2 = try WriteEthernetHeader(eth, dst)
+	let zeroIp: Array[U8, 4] = Array.Zero()
+	let arp = ArpPacket.Request(senderMac, zeroIp, targetIp)
+	let l3 = try WriteArpPacket(arp, dst[l2..dst.Len()])
+	.Ok(l2 + l3)
+}
+
+/// Parses and validates an Ethernet II + ARP frame as an RFC 5227 Gratuitous ARP Announcement,
+/// Reply Announcement, or ARP Probe.
+pub fun ParseGarpFrame(frame: Slice[U8]) -> GarpFrame ! PktError {
+	let eth = try ParseEthernetHeader(frame)
+	if eth.etherType != ETHER_TYPE_ARP {
+		return .Err(NewPktError(.UnsupportedEtherType, "net-pkt: GARP frame EtherType must be ARP (0x0806)"))
+	}
+	if !IsBroadcastMac(eth.dstMac) {
+		return .Err(NewPktError(.InvalidArp, "net-pkt: GARP frame Ethernet destination must be broadcast"))
+	}
+	let arp = try ParseArpPacket(frame[eth.headerLen..frame.Len()])
+	if IsZeroIpv4(arp.targetIp) {
+		return .Err(NewPktError(.InvalidArp, "net-pkt: GARP target IP cannot be 0.0.0.0"))
+	}
+
+	if arp.operation == ARP_OP_REQUEST && GarpIpv4Eq(arp.senderIp, arp.targetIp) {
+		return .Ok(GarpFrame{
+			kind: .Announcement
+			senderMac: arp.senderMac
+			targetIp: arp.targetIp
+			dstMac: eth.dstMac
+		})
+	}
+	if arp.operation == ARP_OP_REQUEST && IsZeroIpv4(arp.senderIp) {
+		return .Ok(GarpFrame{
+			kind: .Probe
+			senderMac: arp.senderMac
+			targetIp: arp.targetIp
+			dstMac: eth.dstMac
+		})
+	}
+	if arp.operation == ARP_OP_REPLY && GarpIpv4Eq(arp.senderIp, arp.targetIp) {
+		return .Ok(GarpFrame{
+			kind: .ReplyAnnouncement
+			senderMac: arp.senderMac
+			targetIp: arp.targetIp
+			dstMac: eth.dstMac
+		})
+	}
+	.Err(NewPktError(.InvalidArp, "net-pkt: ARP frame is neither a valid GARP announcement nor ARP probe"))
+}
+
+// --- RFC 4861 IPv6 Unsolicited Neighbor Advertisement (VIP Failover) ---
+
+/// Parsed RFC 4861 IPv6 Unsolicited Neighbor Advertisement with Target Link-Layer Address option.
+pub struct UnsolicitedNaPacket {
+	pub srcIp: Array[U8, 16]
+	pub dstIp: Array[U8, 16]
+	pub targetIp: Array[U8, 16]
+	pub targetMac: Array[U8, 6]
+	pub isRouter: Bool
+	pub isSolicited: Bool
+	pub isOverride: Bool
+	pub checksum: U16
+}
+
+/// Encodes a 32-byte RFC 4861 ICMPv6 Unsolicited Neighbor Advertisement (with Target Link-Layer Address option
+/// and ICMPv6 pseudo-header checksum) into `dstBuf`. Returns `32`.
+pub fun WriteUnsolicitedNaIcmpv6Into(
+	srcIp: Array[U8, 16],
+	dstIp: Array[U8, 16],
+	targetIp: Array[U8, 16],
+	targetMac: Array[U8, 6],
+	isRouter: Bool,
+	isOverride: Bool,
+	dstBuf: Slice[U8],
+) -> I64 ! PktError {
+	if !HasBytes(dstBuf.Len(), 0, ICMPV6_NA_WITH_TLLA_LEN) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for ICMPv6 NA (< 32 bytes)"))
+	}
+	dstBuf[0] = ICMPV6_TYPE_NEIGHBOR_ADVERT
+	dstBuf[1] = 0u8
+	PutU16Be(dstBuf, 2, 0u16)
+
+	var flags: U32 = 0u32
+	if isRouter {
+		flags |= ICMPV6_NA_FLAG_ROUTER
+	}
+	if isOverride {
+		flags |= ICMPV6_NA_FLAG_OVERRIDE
+	}
+	PutU32Be(dstBuf, 4, flags)
+
+	var i: I64 = 0
+	for i < 16 {
+		dstBuf[8 + i] = targetIp[i]
+		i += 1
+	}
+	// Target Link-Layer Address Option (Type=2, Length=1 unit of 8 bytes, 6B MAC)
+	dstBuf[24] = NDP_OPT_TARGET_LINK_ADDR
+	dstBuf[25] = 1u8
+	var j: I64 = 0
+	for j < 6 {
+		dstBuf[26 + j] = targetMac[j]
+		j += 1
+	}
+
+	let csum = Icmpv6Checksum(srcIp, dstIp, dstBuf[0..ICMPV6_NA_WITH_TLLA_LEN])
+	PutU16Be(dstBuf, 2, csum)
+	.Ok(ICMPV6_NA_WITH_TLLA_LEN)
+}
+
+/// Encodes a complete 86-byte Ethernet II + IPv6 (Hop Limit 255, `dst = ff02::1`) + ICMPv6 Unsolicited
+/// Neighbor Advertisement frame into `dstBuf` for IPv6 VIP failover. Returns `86`.
+pub fun WriteUnsolicitedNaFrameInto(
+	srcMac: Array[U8, 6],
+	srcIp: Array[U8, 16],
+	targetIp: Array[U8, 16],
+	isRouter: Bool,
+	isOverride: Bool,
+	dstBuf: Slice[U8],
+) -> I64 ! PktError {
+	if !HasBytes(dstBuf.Len(), 0, UNSOLICITED_NA_FRAME_LEN) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for Unsolicited NA frame (< 86 bytes)"))
+	}
+	let dstIp = Ipv6AllNodesMulticast()
+	let eth = EthernetHeader{
+		dstMac: Ipv6AllNodesMulticastMac()
+		srcMac: srcMac
+		vlanCount: 0u8
+		outerVlan: VlanTag.Zero()
+		innerVlan: VlanTag.Zero()
+		etherType: ETHER_TYPE_IPV6
+		headerLen: ETH_HEADER_LEN
+	}
+	let l2 = try WriteEthernetHeader(eth, dstBuf)
+	let ip6 = Ipv6Header{
+		version: 6u8
+		trafficClass: 0u8
+		flowLabel: 0u32
+		payloadLen: ICMPV6_NA_WITH_TLLA_LEN as U16
+		nextHeader: IP_PROTO_ICMPV6
+		hopLimit: NDP_HOP_LIMIT
+		srcIp: srcIp
+		dstIp: dstIp
+	}
+	let l3 = try WriteIpv6Header(ip6, dstBuf[l2..dstBuf.Len()])
+	let l4 = try WriteUnsolicitedNaIcmpv6Into(
+		srcIp,
+		dstIp,
+		targetIp,
+		srcMac,
+		isRouter,
+		isOverride,
+		dstBuf[l2 + l3..dstBuf.Len()],
+	)
+	.Ok(l2 + l3 + l4)
+}
+
+/// Parses and validates a 32-byte RFC 4861 ICMPv6 Unsolicited Neighbor Advertisement
+/// (`type = 136`, `code = 0`, `Solicited = 0`, Target Link-Layer Address option present,
+/// and optional ICMPv6 pseudo-header checksum verification).
+pub fun ParseUnsolicitedNaIcmpv6(
+	srcIp: Array[U8, 16],
+	dstIp: Array[U8, 16],
+	buf: Slice[U8],
+	verifyChecksum: Bool,
+) -> UnsolicitedNaPacket ! PktError {
+	if !HasBytes(buf.Len(), 0, ICMPV6_NA_WITH_TLLA_LEN) {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated ICMPv6 Neighbor Advertisement (< 32 bytes)"))
+	}
+	if buf.Len() != ICMPV6_NA_WITH_TLLA_LEN {
+		return .Err(NewPktError(.InvalidTotalLength, "net-pkt: unexpected ICMPv6 Unsolicited NA length"))
+	}
+	if buf[0] != ICMPV6_TYPE_NEIGHBOR_ADVERT {
+		return .Err(NewPktError(.UnsupportedProtocol, "net-pkt: ICMPv6 type must be Neighbor Advertisement (136)"))
+	}
+	if buf[1] != 0u8 {
+		return .Err(NewPktError(.MalformedOption, "net-pkt: ICMPv6 Neighbor Advertisement code must be 0"))
+	}
+	if verifyChecksum && !VerifyIcmpv6Checksum(srcIp, dstIp, buf) {
+		return .Err(NewPktError(.InvalidChecksum, "net-pkt: invalid ICMPv6 Neighbor Advertisement checksum"))
+	}
+	let csum = GetU16Be(buf, 2)
+	let flags = GetU32Be(buf, 4)
+	let isSolicited = (flags & ICMPV6_NA_FLAG_SOLICITED) != 0u32
+	if isSolicited {
+		return .Err(NewPktError(.MalformedOption, "net-pkt: unsolicited Neighbor Advertisement must have S=0"))
+	}
+	if buf[24] != NDP_OPT_TARGET_LINK_ADDR || buf[25] != 1u8 {
+		return .Err(NewPktError(.MalformedOption, "net-pkt: missing or invalid Target Link-Layer Address option"))
+	}
+
+	var targetIp: Array[U8, 16] = Array.Zero()
+	var i: I64 = 0
+	for i < 16 {
+		targetIp[i] = buf[8 + i]
+		i += 1
+	}
+	var targetMac: Array[U8, 6] = Array.Zero()
+	var j: I64 = 0
+	for j < 6 {
+		targetMac[j] = buf[26 + j]
+		j += 1
+	}
+
+	.Ok(UnsolicitedNaPacket{
+		srcIp: srcIp
+		dstIp: dstIp
+		targetIp: targetIp
+		targetMac: targetMac
+		isRouter: (flags & ICMPV6_NA_FLAG_ROUTER) != 0u32
+		isSolicited: false
+		isOverride: (flags & ICMPV6_NA_FLAG_OVERRIDE) != 0u32
+		checksum: csum
+	})
+}
+
+/// Parses and validates an Ethernet II + IPv6 + ICMPv6 Unsolicited Neighbor Advertisement frame.
+/// Enforces RFC 4861 Hop Limit == 255, `nextHeader == 58`, and optional ICMPv6 checksum verification.
+pub fun ParseUnsolicitedNaFrame(frame: Slice[U8], verifyChecksum: Bool) -> UnsolicitedNaPacket ! PktError {
+	let eth = try ParseEthernetHeader(frame)
+	if eth.etherType != ETHER_TYPE_IPV6 {
+		return .Err(NewPktError(.UnsupportedEtherType, "net-pkt: Unsolicited NA frame EtherType must be IPv6 (0x86DD)"))
+	}
+	let ip6 = try ParseIpv6Header(frame[eth.headerLen..frame.Len()])
+	if ip6.hopLimit != NDP_HOP_LIMIT {
+		return .Err(NewPktError(.MalformedOption, "net-pkt: RFC 4861 Neighbor Advertisement Hop Limit must be 255"))
+	}
+	if ip6.nextHeader != IP_PROTO_ICMPV6 {
+		return .Err(NewPktError(.UnsupportedProtocol, "net-pkt: Unsolicited NA IPv6 nextHeader must be ICMPv6 (58)"))
+	}
+	let icmpOff = eth.headerLen + IPV6_HEADER_LEN
+	let icmpLen = ip6.payloadLen as I64
+	let icmpSlice = try BoundedSubSlice(frame, icmpOff, icmpLen)
+	ParseUnsolicitedNaIcmpv6(ip6.srcIp, ip6.dstIp, icmpSlice, verifyChecksum)
+}
