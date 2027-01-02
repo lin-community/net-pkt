@@ -20,11 +20,11 @@ Designed as the shared L1 wire-protocol foundation for routers, NAT/firewalls, p
   - IPv4 (`20..60B`): strict `version == 4`, `IHL >= 5`, `IHL*4 <= totalLen <= buf.Len()`, DSCP/ECN, DF/MF/fragOffset, TTL, protocol, options/payload slice extraction, and register-direct header checksum writer.
   - IPv6 (`40B`): strict `version == 6`, trafficClass, 20-bit flowLabel, `payloadLen <= remaining`, nextHeader, hopLimit.
   - Bounded IPv6 extension-header walker (`Hop-by-Hop`, `Routing`, `Fragment`, `AH`, `DstOpts`, `Mobility`, `NoNext`) with hard depth limit `MAX_IPV6_EXT_HEADERS = 16` against cyclic/deep extension-header DoS.
-- **L4 Transport & Control (`src/transport.lin`, `@file:NoGC`)**:
+- **L4 Transport & Control (`src/icmp.lin`, `src/udp.lin`, `src/tcp.lin`, `@file:NoGC`)**:
   - ICMPv4 (`8B`) and ICMPv6 (`8B`) headers, Echo ID/Seq helpers, and checksummed packet writers.
   - UDP (`8B`): strict `8 <= length <= remaining`, single-pass copy+checksum IPv4 UDP writer, mandatory-checksum IPv6 UDP writer.
   - TCP (`20..60B`): strict `dataOffset >= 5`, all 8 control flags (`FIN`/`SYN`/`RST`/`PSH`/`ACK`/`URG`/`ECE`/`CWR`), and bounded option parser (`MSS`, `WScale`, `SACK-Permitted`, `Timestamp`, `NOP`, `EOL`) rejecting `len < 2` to prevent zero-length option infinite loops.
-- **Unified Packet Inspector & Flow 5-Tuple (`src/packet.lin`, `@file:NoGC`)**:
+- **Unified Packet Inspector & Flow 5-Tuple (`src/packet.lin`, `src/packet_parse.lin`, `@file:NoGC`)**:
   - `ParseEthernetPacket` and `ParseIpPacket` zero-allocation L2 -> L3 -> L4 dissection.
   - `FlowKey` 5-tuple extraction (`isIpv6`, `protocol`, `srcIp`, `dstIp`, `srcPort`, `dstPort`), `Reverse()`, deterministic 64-bit `FlowHash`, and bidirectional `SymmetricHash` for RSS/NAT/conntrack.
 
@@ -34,7 +34,7 @@ Add `net-pkt` to `lin.toml` with a module alias (since Lin module identifiers ca
 
 ```toml
 [dependencies]
-net_pkt = { git = "https://github.com/lin-community/net-pkt", tag = "0.1.1" }
+net_pkt = { git = "https://github.com/lin-community/net-pkt", tag = "0.1.3" }
 ```
 
 ```lin
@@ -54,14 +54,14 @@ fun InspectFrame(wire: Slice[U8]) -> U64 {
 
 ## Benchmarks
 
-Measured with `lin bench --opt speed --samples 5 --time 200ms .` on `aarch64-macos` (`Lin 0.22.0-rc.1`):
+Measured with `lin bench --opt speed --time 100ms --samples 3 .` on `aarch64-macos` (`Lin 0.22.0`, `net-pkt 0.1.3`):
 
-| Benchmark | `0.1.0` Baseline | `0.1.1` Optimized | Speedup | Throughput | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchInternetChecksum64KB` | `16.8 us` (`3.63 GB/s`) | **`14.6 us`** | **1.15×** | **`4.18 GB/s`** | `0 B` | `0` |
-| `BenchParseEthIpv4Tcp` | `332.2 ns` (`338.8 MB/s`) | **`281.8 ns`** | **1.18×** | **`399.3 MB/s`** | `0 B` | `0` |
-| `BenchBuildEthIpv4Udp` | `263.5 ns` (`383.6 MB/s`) | **`171.9 ns`** | **1.53×** | **`588.1 MB/s`** | `0 B` | `0` |
-| `BenchParseIpv6Tcp5Tuple` | `357.8 ns` (`330.5 MB/s`) | **`273.6 ns`** | **1.31×** | **`432.3 MB/s`** | `0 B` | `0` |
+| Benchmark | `0.1.3` Median | Throughput | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: |
+| `BenchInternetChecksum64KB` | **`16.1 us`** | **`3.79 GB/s`** | `0 B` | `0` |
+| `BenchParseEthIpv4Tcp` | **`284.4 ns`** | **`395.7 MB/s`** | `0 B` | `0` |
+| `BenchBuildEthIpv4Udp` | **`171.7 ns`** | **`588.8 MB/s`** | `0 B` | `0` |
+| `BenchParseIpv6Tcp5Tuple` | **`276.2 ns`** | **`428.2 MB/s`** | `0 B` | `0` |
 
 ## License
 

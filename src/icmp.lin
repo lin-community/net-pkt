@@ -1,0 +1,214 @@
+//! ICMPv4 and ICMPv6 header parsers and checksummed packet writers (RFC 792 / RFC 4443).
+@file:NoGC
+
+/// Fixed ICMPv4 header size in bytes.
+pub const ICMP_HEADER_LEN: I64 = 8
+
+/// ICMPv4 Echo Reply type (0).
+pub const ICMP_TYPE_ECHO_REPLY: U8 = 0u8
+
+/// ICMPv4 Destination Unreachable type (3).
+pub const ICMP_TYPE_DEST_UNREACHABLE: U8 = 3u8
+
+/// ICMPv4 Echo Request type (8).
+pub const ICMP_TYPE_ECHO_REQUEST: U8 = 8u8
+
+/// ICMPv4 Time Exceeded type (11).
+pub const ICMP_TYPE_TIME_EXCEEDED: U8 = 11u8
+
+/// Fixed ICMPv6 header size in bytes.
+pub const ICMPV6_HEADER_LEN: I64 = 8
+
+/// ICMPv6 Destination Unreachable type (1).
+pub const ICMPV6_TYPE_DEST_UNREACHABLE: U8 = 1u8
+
+/// ICMPv6 Packet Too Big type (2).
+pub const ICMPV6_TYPE_PACKET_TOO_BIG: U8 = 2u8
+
+/// ICMPv6 Time Exceeded type (3).
+pub const ICMPV6_TYPE_TIME_EXCEEDED: U8 = 3u8
+
+/// ICMPv6 Echo Request type (128).
+pub const ICMPV6_TYPE_ECHO_REQUEST: U8 = 128u8
+
+/// ICMPv6 Echo Reply type (129).
+pub const ICMPV6_TYPE_ECHO_REPLY: U8 = 129u8
+
+/// ICMPv6 Neighbor Solicitation type (135).
+pub const ICMPV6_TYPE_NEIGHBOR_SOLICIT: U8 = 135u8
+
+/// ICMPv6 Neighbor Advertisement type (136).
+pub const ICMPV6_TYPE_NEIGHBOR_ADVERT: U8 = 136u8
+
+// --- ICMPv4 ---
+
+/// Parsed 8-byte ICMPv4 header (RFC 792).
+pub struct Icmpv4Header {
+	pub icmpType: U8
+	pub code: U8
+	pub checksum: U16
+	pub restOfHeader: U32
+}
+
+def Icmpv4Header {
+	/// Returns a zero-initialized `Icmpv4Header`.
+	@Inline
+	pub fun Zero() -> Icmpv4Header {
+		Icmpv4Header{
+			icmpType: 0u8
+			code: 0u8
+			checksum: 0u16
+			restOfHeader: 0u32
+		}
+	}
+
+	/// Constructs an ICMPv4 Echo Request/Reply header from `(icmpType, id, seq)`.
+	pub fun Echo(icmpType: U8, id: U16, seq: U16) -> Icmpv4Header {
+		Icmpv4Header{
+			icmpType: icmpType
+			code: 0u8
+			checksum: 0u16
+			restOfHeader: ((id as U32) << 16u32) | (seq as U32)
+		}
+	}
+
+	/// Returns the 16-bit Echo Identifier from `restOfHeader`.
+	@Inline
+	pub fun EchoId(self) -> U16 {
+		((self.restOfHeader >> 16u32) & 0xFFFFu32) as U16
+	}
+
+	/// Returns the 16-bit Echo Sequence Number from `restOfHeader`.
+	@Inline
+	pub fun EchoSeq(self) -> U16 {
+		(self.restOfHeader & 0xFFFFu32) as U16
+	}
+}
+
+/// Parses an 8-byte ICMPv4 header from `buf`.
+pub fun ParseIcmpv4Header(buf: Slice[U8]) -> Icmpv4Header ! PktError {
+	if !HasBytes(buf.Len(), 0, ICMP_HEADER_LEN) {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated ICMPv4 header (< 8 bytes)"))
+	}
+	.Ok(Icmpv4Header{
+		icmpType: buf[0]
+		code: buf[1]
+		checksum: GetU16Be(buf, 2)
+		restOfHeader: GetU32Be(buf, 4)
+	})
+}
+
+/// Writes an ICMPv4 header and payload into `dst`, optionally computing the ICMPv4 checksum.
+pub fun WriteIcmpv4Packet(
+	hdr: Icmpv4Header,
+	payload: Slice[U8],
+	dst: Slice[U8],
+	computeChecksum: Bool,
+) -> I64 ! PktError {
+	let pLen = payload.Len()
+	if !HasBytes(dst.Len(), 0, ICMP_HEADER_LEN) || !HasBytes(dst.Len(), ICMP_HEADER_LEN, pLen) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for ICMPv4 packet"))
+	}
+	let totalLen = ICMP_HEADER_LEN + pLen
+	dst[0] = hdr.icmpType
+	dst[1] = hdr.code
+	PutU16Be(dst, 2, if computeChecksum { 0u16 } else { hdr.checksum })
+	PutU32Be(dst, 4, hdr.restOfHeader)
+	if pLen > 0 {
+		try CopyInto(dst, ICMP_HEADER_LEN, payload)
+	}
+	if computeChecksum {
+		let csum = Icmpv4Checksum(dst[0..totalLen])
+		PutU16Be(dst, 2, csum)
+	}
+	.Ok(totalLen)
+}
+
+// --- ICMPv6 ---
+
+/// Parsed 8-byte ICMPv6 header (RFC 4443).
+pub struct Icmpv6Header {
+	pub icmpType: U8
+	pub code: U8
+	pub checksum: U16
+	pub restOfHeader: U32
+}
+
+def Icmpv6Header {
+	/// Returns a zero-initialized `Icmpv6Header`.
+	@Inline
+	pub fun Zero() -> Icmpv6Header {
+		Icmpv6Header{
+			icmpType: 0u8
+			code: 0u8
+			checksum: 0u16
+			restOfHeader: 0u32
+		}
+	}
+
+	/// Constructs an ICMPv6 Echo Request/Reply header from `(icmpType, id, seq)`.
+	pub fun Echo(icmpType: U8, id: U16, seq: U16) -> Icmpv6Header {
+		Icmpv6Header{
+			icmpType: icmpType
+			code: 0u8
+			checksum: 0u16
+			restOfHeader: ((id as U32) << 16u32) | (seq as U32)
+		}
+	}
+
+	/// Returns the 16-bit Echo Identifier from `restOfHeader`.
+	@Inline
+	pub fun EchoId(self) -> U16 {
+		((self.restOfHeader >> 16u32) & 0xFFFFu32) as U16
+	}
+
+	/// Returns the 16-bit Echo Sequence Number from `restOfHeader`.
+	@Inline
+	pub fun EchoSeq(self) -> U16 {
+		(self.restOfHeader & 0xFFFFu32) as U16
+	}
+}
+
+/// Parses an 8-byte ICMPv6 header from `buf`.
+pub fun ParseIcmpv6Header(buf: Slice[U8]) -> Icmpv6Header ! PktError {
+	if !HasBytes(buf.Len(), 0, ICMPV6_HEADER_LEN) {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated ICMPv6 header (< 8 bytes)"))
+	}
+	.Ok(Icmpv6Header{
+		icmpType: buf[0]
+		code: buf[1]
+		checksum: GetU16Be(buf, 2)
+		restOfHeader: GetU32Be(buf, 4)
+	})
+}
+
+/// Writes an ICMPv6 header and payload into `dst`, optionally computing the IPv6 pseudo-header checksum.
+pub fun WriteIcmpv6Packet(
+	srcIp: Array[U8, 16],
+	dstIp: Array[U8, 16],
+	hdr: Icmpv6Header,
+	payload: Slice[U8],
+	dst: Slice[U8],
+	computeChecksum: Bool,
+) -> I64 ! PktError {
+	let pLen = payload.Len()
+	if !HasBytes(dst.Len(), 0, ICMPV6_HEADER_LEN) || !HasBytes(dst.Len(), ICMPV6_HEADER_LEN, pLen) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for ICMPv6 packet"))
+	}
+	let totalLen = ICMPV6_HEADER_LEN + pLen
+	if totalLen > 65535 {
+		return .Err(NewPktError(.PayloadTooLarge, "net-pkt: ICMPv6 packet exceeds 65535 bytes"))
+	}
+	dst[0] = hdr.icmpType
+	dst[1] = hdr.code
+	PutU16Be(dst, 2, if computeChecksum { 0u16 } else { hdr.checksum })
+	PutU32Be(dst, 4, hdr.restOfHeader)
+	if pLen > 0 {
+		try CopyInto(dst, ICMPV6_HEADER_LEN, payload)
+	}
+	if computeChecksum {
+		let csum = Icmpv6Checksum(srcIp, dstIp, dst[0..totalLen])
+		PutU16Be(dst, 2, csum)
+	}
+	.Ok(totalLen)
+}

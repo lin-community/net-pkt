@@ -20,11 +20,11 @@
   - IPv4（`20..60B`）：严格校验 `version == 4`、`IHL >= 5`、`IHL*4 <= totalLen <= buf.Len()`，完整解析 DSCP/ECN、DF/MF/fragOffset、TTL、协议号与选项/载荷切片，并提供直接基于寄存器计算校验和的高速写入器。
   - IPv6（`40B`）：严格校验 `version == 6`、Traffic Class、20 位 Flow Label、`payloadLen <= remaining`、Next Header、Hop Limit。
   - 有界 IPv6 扩展头遍历器（支持 `Hop-by-Hop`、`Routing`、`Fragment`、`AH`、`DstOpts`、`Mobility`、`NoNext`），硬上限 `MAX_IPV6_EXT_HEADERS = 16`，防御循环/超深扩展头链 DoS。
-- **L4 传输与控制协议（`src/transport.lin`，`@file:NoGC`）**：
+- **L4 传输与控制协议（`src/icmp.lin`、`src/udp.lin`、`src/tcp.lin`，`@file:NoGC`）**：
   - ICMPv4（`8B`）与 ICMPv6（`8B`）首部解析、Echo ID/Seq 辅助方法与带校验和打包。
   - UDP（`8B`）：严格校验 `8 <= length <= remaining`，IPv4 UDP 单遍拷贝+校验和写入，IPv6 UDP 强制校验和写入。
   - TCP（`20..60B`）：严格校验 `dataOffset >= 5`，支持 8 个控制标志位（`FIN`/`SYN`/`RST`/`PSH`/`ACK`/`URG`/`ECE`/`CWR`），内置有界选项解析器（`MSS`、`WScale`、`SACK-Permitted`、`Timestamp`、`NOP`、`EOL`），拒绝 `len < 2` 以防御零长度选项死循环攻击。
-- **统一包检查器与五元组流哈希（`src/packet.lin`，`@file:NoGC`）**：
+- **统一包检查器与五元组流哈希（`src/packet.lin`、`src/packet_parse.lin`，`@file:NoGC`）**：
   - `ParseEthernetPacket` 与 `ParseIpPacket` 零分配完成 L2 -> L3 -> L4 联合解析。
   - 提取 `FlowKey` 五元组，支持 `Reverse()`、确定性 64 位 `FlowHash` 与双向一致的 `SymmetricHash`（适用于 RSS / NAT / 连接跟踪）。
 
@@ -34,7 +34,7 @@
 
 ```toml
 [dependencies]
-net_pkt = { git = "https://github.com/lin-community/net-pkt", tag = "0.1.1" }
+net_pkt = { git = "https://github.com/lin-community/net-pkt", tag = "0.1.3" }
 ```
 
 ```lin
@@ -54,14 +54,14 @@ fun InspectFrame(wire: Slice[U8]) -> U64 {
 
 ## 基准测试
 
-在 `aarch64-macos`（`Lin 0.22.0-rc.1`）下运行 `lin bench --opt speed --samples 5 --time 200ms .` 实测结果：
+在 `aarch64-macos`（`Lin 0.22.0`，`net-pkt 0.1.3`）下运行 `lin bench --opt speed --time 100ms --samples 3 .` 实测结果：
 
-| Benchmark | `0.1.0` 基线 | `0.1.1` 优化后 | 加速比 | 吞吐量 | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchInternetChecksum64KB` | `16.8 us` (`3.63 GB/s`) | **`14.6 us`** | **1.15×** | **`4.18 GB/s`** | `0 B` | `0` |
-| `BenchParseEthIpv4Tcp` | `332.2 ns` (`338.8 MB/s`) | **`281.8 ns`** | **1.18×** | **`399.3 MB/s`** | `0 B` | `0` |
-| `BenchBuildEthIpv4Udp` | `263.5 ns` (`383.6 MB/s`) | **`171.9 ns`** | **1.53×** | **`588.1 MB/s`** | `0 B` | `0` |
-| `BenchParseIpv6Tcp5Tuple` | `357.8 ns` (`330.5 MB/s`) | **`273.6 ns`** | **1.31×** | **`432.3 MB/s`** | `0 B` | `0` |
+| Benchmark | `0.1.3` 中位数 | 吞吐量 | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: |
+| `BenchInternetChecksum64KB` | **`16.1 us`** | **`3.79 GB/s`** | `0 B` | `0` |
+| `BenchParseEthIpv4Tcp` | **`284.4 ns`** | **`395.7 MB/s`** | `0 B` | `0` |
+| `BenchBuildEthIpv4Udp` | **`171.7 ns`** | **`588.8 MB/s`** | `0 B` | `0` |
+| `BenchParseIpv6Tcp5Tuple` | **`276.2 ns`** | **`428.2 MB/s`** | `0 B` | `0` |
 
 ## 许可证
 

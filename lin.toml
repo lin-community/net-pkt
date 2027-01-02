@@ -1,6 +1,6 @@
 [package]
 name = "net-pkt"
-version = "0.1.2"
+version = "0.1.3"
 lin = ">=0.22.0"
 entry = "src"
 description = "Zero-GC pure-Lin L2-L4 network packet parser, builder, flow inspector, and RFC checksum kernel."

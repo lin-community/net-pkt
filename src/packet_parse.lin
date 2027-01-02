@@ -1,0 +1,385 @@
+//! Unified zero-allocation L2 -> L3 -> L4 packet parsers (`ParseEthernetPacket`, `ParseIpPacket`).
+@file:NoGC
+
+import core.simd
+
+fun ParseL4NonTcp(
+	var pkt: ParsedPacket,
+	buf: Slice[U8],
+	proto: U8,
+	l4Off: I64,
+	l4Len: I64,
+	isIpv6: Bool,
+) -> Unit ! PktError {
+	if proto == IP_PROTO_UDP {
+		if l4Len < UDP_HEADER_LEN {
+			return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated UDP header (< 8 bytes)"))
+		}
+		let uLen = GetU16Be(buf, l4Off + 4)
+		let uLenI64 = uLen as I64
+		if uLenI64 < UDP_HEADER_LEN {
+			return .Err(NewPktError(.InvalidTotalLength, "net-pkt: UDP length < 8"))
+		}
+		if uLenI64 > l4Len {
+			return .Err(NewPktError(.InvalidTotalLength, "net-pkt: UDP length exceeds remaining buffer"))
+		}
+		let srcPort = GetU16Be(buf, l4Off)
+		let dstPort = GetU16Be(buf, l4Off + 2)
+		pkt.l4Kind = .Udp
+		pkt.udp.srcPort = srcPort
+		pkt.udp.dstPort = dstPort
+		pkt.udp.length = uLen
+		pkt.udp.checksum = GetU16Be(buf, l4Off + 6)
+		pkt.l4Len = uLenI64
+		pkt.payloadOffset = l4Off + UDP_HEADER_LEN
+		pkt.payloadLen = uLenI64 - UDP_HEADER_LEN
+		pkt.flow.srcPort = srcPort
+		pkt.flow.dstPort = dstPort
+	} else if !isIpv6 && proto == IP_PROTO_ICMP {
+		if l4Len < ICMP_HEADER_LEN {
+			return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated ICMPv4 header (< 8 bytes)"))
+		}
+		let iType = buf[l4Off]
+		let rest = GetU32Be(buf, l4Off + 4)
+		pkt.l4Kind = .Icmpv4
+		pkt.icmpv4.icmpType = iType
+		pkt.icmpv4.code = buf[l4Off + 1]
+		pkt.icmpv4.checksum = GetU16Be(buf, l4Off + 2)
+		pkt.icmpv4.restOfHeader = rest
+		pkt.payloadOffset = l4Off + ICMP_HEADER_LEN
+		pkt.payloadLen = l4Len - ICMP_HEADER_LEN
+		if iType == ICMP_TYPE_ECHO_REQUEST || iType == ICMP_TYPE_ECHO_REPLY {
+			pkt.flow.srcPort = ((rest >> 16u32) & 0xFFFFu32) as U16
+			pkt.flow.dstPort = (rest & 0xFFFFu32) as U16
+		}
+	} else if isIpv6 && proto == IP_PROTO_ICMPV6 {
+		if l4Len < ICMPV6_HEADER_LEN {
+			return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated ICMPv6 header (< 8 bytes)"))
+		}
+		let iType = buf[l4Off]
+		let rest = GetU32Be(buf, l4Off + 4)
+		pkt.l4Kind = .Icmpv6
+		pkt.icmpv6.icmpType = iType
+		pkt.icmpv6.code = buf[l4Off + 1]
+		pkt.icmpv6.checksum = GetU16Be(buf, l4Off + 2)
+		pkt.icmpv6.restOfHeader = rest
+		pkt.payloadOffset = l4Off + ICMPV6_HEADER_LEN
+		pkt.payloadLen = l4Len - ICMPV6_HEADER_LEN
+		if iType == ICMPV6_TYPE_ECHO_REQUEST || iType == ICMPV6_TYPE_ECHO_REPLY {
+			pkt.flow.srcPort = ((rest >> 16u32) & 0xFFFFu32) as U16
+			pkt.flow.dstPort = (rest & 0xFFFFu32) as U16
+		}
+	} else {
+		pkt.l4Kind = .Unknown
+		pkt.payloadOffset = l4Off
+		pkt.payloadLen = l4Len
+	}
+	.Ok(.())
+}
+
+@Inline
+fun ParseL4Direct(
+	var pkt: ParsedPacket,
+	buf: Slice[U8],
+	proto: U8,
+	l4Off: I64,
+	l4Len: I64,
+	isIpv6: Bool,
+) -> Unit ! PktError {
+	if !HasBytes(buf.Len(), l4Off, l4Len) {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: L4 slice bounds out of range"))
+	}
+	pkt.l4Offset = l4Off
+	pkt.l4Len = l4Len
+	pkt.flow.protocol = proto
+
+	if proto == IP_PROTO_TCP {
+		if l4Len < TCP_MIN_HEADER_LEN {
+			return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated TCP header (< 20 bytes)"))
+		}
+		let tv = simd.U8x16.LoadSlice(buf, l4Off)
+		let dataOffset = tv.lanes[12] >> 4u8
+		if dataOffset < 5u8 {
+			return .Err(NewPktError(.InvalidHeaderLength, "net-pkt: TCP dataOffset < 5"))
+		}
+		let hdrLen = dataOffset as I64 * 4
+		if l4Len < hdrLen {
+			return .Err(NewPktError(.TruncatedHeader, "net-pkt: TCP buffer shorter than dataOffset*4"))
+		}
+		let srcPort = ((tv.lanes[0] as U16) << 8u16) | (tv.lanes[1] as U16)
+		let dstPort = ((tv.lanes[2] as U16) << 8u16) | (tv.lanes[3] as U16)
+		pkt.l4Kind = .Tcp
+		pkt.tcp.srcPort = srcPort
+		pkt.tcp.dstPort = dstPort
+		pkt.tcp.seqNum = ((tv.lanes[4] as U32) << 24u32) | ((tv.lanes[5] as U32) << 16u32) |
+			((tv.lanes[6] as U32) << 8u32) | (tv.lanes[7] as U32)
+		pkt.tcp.ackNum = ((tv.lanes[8] as U32) << 24u32) | ((tv.lanes[9] as U32) << 16u32) |
+			((tv.lanes[10] as U32) << 8u32) | (tv.lanes[11] as U32)
+		pkt.tcp.dataOffset = dataOffset
+		pkt.tcp.flags = tv.lanes[13]
+		pkt.tcp.windowSize = ((tv.lanes[14] as U16) << 8u16) | (tv.lanes[15] as U16)
+		pkt.tcp.checksum = GetU16Be(buf, l4Off + 16)
+		pkt.tcp.urgentPtr = GetU16Be(buf, l4Off + 18)
+		pkt.tcp.headerLen = hdrLen
+		pkt.tcp.optionsOffset = TCP_MIN_HEADER_LEN
+		pkt.tcp.optionsLen = hdrLen - TCP_MIN_HEADER_LEN
+		pkt.tcp.payloadOffset = hdrLen
+		pkt.tcp.payloadLen = l4Len - hdrLen
+		pkt.payloadOffset = l4Off + hdrLen
+		pkt.payloadLen = l4Len - hdrLen
+		pkt.flow.srcPort = srcPort
+		pkt.flow.dstPort = dstPort
+		return .Ok(.())
+	}
+	ParseL4NonTcp(var pkt, buf, proto, l4Off, l4Len, isIpv6)
+}
+
+@Inline
+fun ParseIpv4Direct(var pkt: ParsedPacket, buf: Slice[U8], l3Off: I64) -> Unit ! PktError {
+	let n = buf.Len()
+	if !HasBytes(n, l3Off, IPV4_MIN_HEADER_LEN) {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated IPv4 header (< 20 bytes)"))
+	}
+	let l3Rem = n - l3Off
+	let verIhl = buf[l3Off]
+	let version = verIhl >> 4u8
+	if version != 4u8 {
+		return .Err(NewPktError(.InvalidVersion, "net-pkt: IPv4 version field != 4"))
+	}
+	let ihl = verIhl & 0x0Fu8
+	if ihl < 5u8 {
+		return .Err(NewPktError(.InvalidHeaderLength, "net-pkt: IPv4 IHL < 5"))
+	}
+	let hdrLen = ihl as I64 * 4
+	if l3Rem < hdrLen {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: IPv4 buffer shorter than IHL*4"))
+	}
+	let totalLen = GetU16Be(buf, l3Off + 2)
+	let totalLenI64 = totalLen as I64
+	if totalLenI64 < hdrLen {
+		return .Err(NewPktError(.InvalidTotalLength, "net-pkt: IPv4 totalLen < IHL*4"))
+	}
+	if totalLenI64 > l3Rem {
+		return .Err(NewPktError(.InvalidTotalLength, "net-pkt: IPv4 totalLen exceeds buffer length"))
+	}
+
+	let hv = simd.U8x16.LoadSlice(buf, l3Off + 4)
+	let dscpEcn = buf[l3Off + 1]
+	let flagsFrag = ((hv.lanes[2] as U16) << 8u16) | (hv.lanes[3] as U16)
+	let fragOffset = flagsFrag & 0x1FFFu16
+	let proto = hv.lanes[5]
+
+	pkt.l3Kind = .Ipv4
+	pkt.l3Offset = l3Off
+	pkt.l3Len = totalLenI64
+	pkt.ipv4.version = version
+	pkt.ipv4.ihl = ihl
+	pkt.ipv4.dscp = dscpEcn >> 2u8
+	pkt.ipv4.ecn = dscpEcn & 0x03u8
+	pkt.ipv4.totalLen = totalLen
+	pkt.ipv4.identification = ((hv.lanes[0] as U16) << 8u16) | (hv.lanes[1] as U16)
+	pkt.ipv4.flags = ((flagsFrag >> 13u16) & 0x07u16) as U8
+	pkt.ipv4.fragOffset = fragOffset
+	pkt.ipv4.ttl = hv.lanes[4]
+	pkt.ipv4.protocol = proto
+	pkt.ipv4.checksum = ((hv.lanes[6] as U16) << 8u16) | (hv.lanes[7] as U16)
+	let s0 = hv.lanes[8]
+	let s1 = hv.lanes[9]
+	let s2 = hv.lanes[10]
+	let s3 = hv.lanes[11]
+	let d0 = hv.lanes[12]
+	let d1 = hv.lanes[13]
+	let d2 = hv.lanes[14]
+	let d3 = hv.lanes[15]
+	pkt.ipv4.srcIp[0] = s0
+	pkt.ipv4.srcIp[1] = s1
+	pkt.ipv4.srcIp[2] = s2
+	pkt.ipv4.srcIp[3] = s3
+	pkt.ipv4.dstIp[0] = d0
+	pkt.ipv4.dstIp[1] = d1
+	pkt.ipv4.dstIp[2] = d2
+	pkt.ipv4.dstIp[3] = d3
+	pkt.ipv4.headerLen = hdrLen
+	pkt.ipv4.optionsOffset = IPV4_MIN_HEADER_LEN
+	pkt.ipv4.optionsLen = hdrLen - IPV4_MIN_HEADER_LEN
+	pkt.ipv4.payloadOffset = hdrLen
+	pkt.ipv4.payloadLen = totalLenI64 - hdrLen
+
+	pkt.hasFlow = true
+	pkt.flow.isIpv6 = false
+	pkt.flow.protocol = proto
+	pkt.flow.srcIp[0] = s0
+	pkt.flow.srcIp[1] = s1
+	pkt.flow.srcIp[2] = s2
+	pkt.flow.srcIp[3] = s3
+	pkt.flow.dstIp[0] = d0
+	pkt.flow.dstIp[1] = d1
+	pkt.flow.dstIp[2] = d2
+	pkt.flow.dstIp[3] = d3
+
+	let l4Off = l3Off + hdrLen
+	let l4Len = totalLenI64 - hdrLen
+	if fragOffset != 0u16 {
+		pkt.l4Kind = .None
+		pkt.l4Offset = l4Off
+		pkt.l4Len = l4Len
+		pkt.payloadOffset = l4Off
+		pkt.payloadLen = l4Len
+		return .Ok(.())
+	}
+	ParseL4Direct(var pkt, buf, proto, l4Off, l4Len, false)
+}
+
+@Inline
+fun ParseIpv6Direct(var pkt: ParsedPacket, buf: Slice[U8], l3Off: I64) -> Unit ! PktError {
+	let n = buf.Len()
+	if !HasBytes(n, l3Off, IPV6_HEADER_LEN) {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated IPv6 header (< 40 bytes)"))
+	}
+	let vtf = GetU32Be(buf, l3Off)
+	let version = ((vtf >> 28u32) & 0x0Fu32) as U8
+	if version != 6u8 {
+		return .Err(NewPktError(.InvalidVersion, "net-pkt: IPv6 version field != 6"))
+	}
+	let payloadLen = GetU16Be(buf, l3Off + 4)
+	let pLen = payloadLen as I64
+	if !HasBytes(n, l3Off + IPV6_HEADER_LEN, pLen) {
+		return .Err(NewPktError(.InvalidTotalLength, "net-pkt: IPv6 payloadLen exceeds buffer length"))
+	}
+	let nextHeader = buf[l3Off + 6]
+	let srcIp = simd.U8x16.LoadSlice(buf, l3Off + 8).lanes
+	let dstIp = simd.U8x16.LoadSlice(buf, l3Off + 24).lanes
+
+	pkt.l3Kind = .Ipv6
+	pkt.l3Offset = l3Off
+	pkt.l3Len = IPV6_HEADER_LEN + pLen
+	pkt.ipv6.version = version
+	pkt.ipv6.trafficClass = ((vtf >> 20u32) & 0xFFu32) as U8
+	pkt.ipv6.flowLabel = vtf & 0x000FFFFFu32
+	pkt.ipv6.payloadLen = payloadLen
+	pkt.ipv6.nextHeader = nextHeader
+	pkt.ipv6.hopLimit = buf[l3Off + 7]
+	pkt.ipv6.srcIp = srcIp
+	pkt.ipv6.dstIp = dstIp
+
+	pkt.hasFlow = true
+	pkt.flow.isIpv6 = true
+	pkt.flow.srcIp = srcIp
+	pkt.flow.dstIp = dstIp
+
+	// Fast path: no IPv6 extension headers (overwhelming majority of IPv6 packets).
+	if !IsIpv6ExtHeader(nextHeader) {
+		pkt.ipv6Ext.upperProtocol = nextHeader
+		pkt.ipv6Ext.upperOffset = IPV6_HEADER_LEN
+		pkt.ipv6Ext.upperLen = pLen
+		pkt.flow.protocol = nextHeader
+		let l4Off = l3Off + IPV6_HEADER_LEN
+		if nextHeader == IP_PROTO_NONE {
+			pkt.l4Kind = .None
+			pkt.l4Offset = l4Off
+			pkt.l4Len = pLen
+			pkt.payloadOffset = l4Off
+			pkt.payloadLen = pLen
+			return .Ok(.())
+		}
+		return ParseL4Direct(var pkt, buf, nextHeader, l4Off, pLen, true)
+	}
+
+	let ipSlice = buf[l3Off..l3Off + IPV6_HEADER_LEN + pLen]
+	let ext = try WalkIpv6ExtHeaders(ipSlice, pkt.ipv6)
+	pkt.ipv6Ext = ext
+	pkt.flow.protocol = ext.upperProtocol
+	let l4Off = l3Off + ext.upperOffset
+	let l4Len = ext.upperLen
+	if (ext.isFragment && ext.fragOffset != 0u16) || ext.upperProtocol == IP_PROTO_NONE {
+		pkt.l4Kind = .None
+		pkt.l4Offset = l4Off
+		pkt.l4Len = l4Len
+		pkt.payloadOffset = l4Off
+		pkt.payloadLen = l4Len
+		return .Ok(.())
+	}
+	ParseL4Direct(var pkt, buf, ext.upperProtocol, l4Off, l4Len, true)
+}
+
+/// Parses an Ethernet II frame (with optional 802.1Q / QinQ VLAN tags) through L3 and L4
+/// without heap allocation, extracting the 5-tuple flow key when an IPv4/IPv6 header is present.
+pub fun ParseEthernetPacket(buf: Slice[U8]) -> ParsedPacket ! PktError {
+	let n = buf.Len()
+	if !HasBytes(n, 0, ETH_HEADER_LEN) {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated Ethernet II header"))
+	}
+	let et0 = GetU16Be(buf, 12)
+	// Fast path: untagged Ethernet II -> IPv4 (no VLANs, single 16B load when n >= 16).
+	if et0 == ETHER_TYPE_IPV4 && n >= 16 {
+		let ev = simd.U8x16.LoadSlice(buf, 0)
+		var pkt = ParsedPacket.Zero()
+		pkt.hasEth = true
+		pkt.eth.dstMac[0] = ev.lanes[0]
+		pkt.eth.dstMac[1] = ev.lanes[1]
+		pkt.eth.dstMac[2] = ev.lanes[2]
+		pkt.eth.dstMac[3] = ev.lanes[3]
+		pkt.eth.dstMac[4] = ev.lanes[4]
+		pkt.eth.dstMac[5] = ev.lanes[5]
+		pkt.eth.srcMac[0] = ev.lanes[6]
+		pkt.eth.srcMac[1] = ev.lanes[7]
+		pkt.eth.srcMac[2] = ev.lanes[8]
+		pkt.eth.srcMac[3] = ev.lanes[9]
+		pkt.eth.srcMac[4] = ev.lanes[10]
+		pkt.eth.srcMac[5] = ev.lanes[11]
+		pkt.eth.etherType = ETHER_TYPE_IPV4
+		pkt.eth.headerLen = ETH_HEADER_LEN
+		try ParseIpv4Direct(var pkt, buf, ETH_HEADER_LEN)
+		return .Ok(pkt)
+	}
+	let eth = try ParseEthernetHeader(buf)
+	var pkt = ParsedPacket.Zero()
+	pkt.hasEth = true
+	pkt.eth = eth
+	let l3Off = eth.headerLen
+	let l3Rem = n - l3Off
+
+	if eth.etherType == ETHER_TYPE_IPV4 {
+		try ParseIpv4Direct(var pkt, buf, l3Off)
+		return .Ok(pkt)
+	}
+	if eth.etherType == ETHER_TYPE_IPV6 {
+		try ParseIpv6Direct(var pkt, buf, l3Off)
+		return .Ok(pkt)
+	}
+	if eth.etherType == ETHER_TYPE_ARP {
+		let arpSlice = try BoundedSubSlice(buf, l3Off, l3Rem)
+		let arp = try ParseArpPacket(arpSlice)
+		pkt.l3Kind = .Arp
+		pkt.l3Offset = l3Off
+		pkt.l3Len = ARP_PACKET_LEN
+		pkt.arp = arp
+		pkt.payloadOffset = l3Off + ARP_PACKET_LEN
+		pkt.payloadLen = l3Rem - ARP_PACKET_LEN
+		return .Ok(pkt)
+	}
+	pkt.l3Kind = .Unknown
+	pkt.l3Offset = l3Off
+	pkt.l3Len = l3Rem
+	pkt.payloadOffset = l3Off
+	pkt.payloadLen = l3Rem
+	.Ok(pkt)
+}
+
+/// Parses a raw L3 IPv4 or IPv6 packet (without an Ethernet header) through L4 without allocating.
+pub fun ParseIpPacket(buf: Slice[U8]) -> ParsedPacket ! PktError {
+	if !HasBytes(buf.Len(), 0, 1) {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: empty IP packet buffer"))
+	}
+	let version = buf[0] >> 4u8
+	var pkt = ParsedPacket.Zero()
+	if version == 4u8 {
+		try ParseIpv4Direct(var pkt, buf, 0)
+		return .Ok(pkt)
+	}
+	if version == 6u8 {
+		try ParseIpv6Direct(var pkt, buf, 0)
+		return .Ok(pkt)
+	}
+	.Err(NewPktError(.InvalidVersion, "net-pkt: IP packet version is neither 4 nor 6"))
+}

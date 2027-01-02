@@ -1,0 +1,187 @@
+//! UDP header parser and IPv4/IPv6 checksummed datagram writers (RFC 768 / RFC 8200).
+@file:NoGC
+
+import core.simd
+
+/// Fixed UDP header size in bytes.
+pub const UDP_HEADER_LEN: I64 = 8
+
+/// Parsed 8-byte UDP header (RFC 768).
+pub struct UdpHeader {
+	pub srcPort: U16
+	pub dstPort: U16
+	pub length: U16
+	pub checksum: U16
+}
+
+def UdpHeader {
+	/// Returns a zero-initialized `UdpHeader`.
+	@Inline
+	pub fun Zero() -> UdpHeader {
+		UdpHeader{
+			srcPort: 0u16
+			dstPort: 0u16
+			length: 0u16
+			checksum: 0u16
+		}
+	}
+}
+
+/// Parses and validates an 8-byte UDP header from `buf` (`length >= 8` and `length <= buf.Len()`).
+pub fun ParseUdpHeader(buf: Slice[U8]) -> UdpHeader ! PktError {
+	let n = buf.Len()
+	if !HasBytes(n, 0, UDP_HEADER_LEN) {
+		return .Err(NewPktError(.TruncatedHeader, "net-pkt: truncated UDP header (< 8 bytes)"))
+	}
+	let length = GetU16Be(buf, 4)
+	let lenI64 = length as I64
+	if lenI64 < UDP_HEADER_LEN {
+		return .Err(NewPktError(.InvalidTotalLength, "net-pkt: UDP length < 8"))
+	}
+	if lenI64 > n {
+		return .Err(NewPktError(.InvalidTotalLength, "net-pkt: UDP length exceeds remaining buffer"))
+	}
+	.Ok(UdpHeader{
+		srcPort: GetU16Be(buf, 0)
+		dstPort: GetU16Be(buf, 2)
+		length: length
+		checksum: GetU16Be(buf, 6)
+	})
+}
+
+/// Returns the bounded UDP payload sub-slice `buf[8 .. hdr.length]`.
+pub fun UdpPayloadSlice(buf: Slice[U8], hdr: UdpHeader) -> Slice[U8] ! PktError {
+	let lenI64 = hdr.length as I64
+	if lenI64 < UDP_HEADER_LEN {
+		return .Err(NewPktError(.InvalidTotalLength, "net-pkt: UDP length < 8"))
+	}
+	BoundedSubSlice(buf, UDP_HEADER_LEN, lenI64 - UDP_HEADER_LEN)
+}
+
+/// Writes a raw 8-byte UDP header into `dst`.
+pub fun WriteUdpHeader(hdr: UdpHeader, dst: Slice[U8]) -> I64 ! PktError {
+	if !HasBytes(dst.Len(), 0, UDP_HEADER_LEN) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for UDP header"))
+	}
+	if hdr.length as I64 < UDP_HEADER_LEN {
+		return .Err(NewPktError(.InvalidTotalLength, "net-pkt: UDP length < 8"))
+	}
+	PutU16Be(dst, 0, hdr.srcPort)
+	PutU16Be(dst, 2, hdr.dstPort)
+	PutU16Be(dst, 4, hdr.length)
+	PutU16Be(dst, 6, hdr.checksum)
+	.Ok(UDP_HEADER_LEN)
+}
+
+/// Writes an IPv4 UDP datagram (header + payload) into `dst`, optionally computing the checksum.
+/// When `computeChecksum` is `true`, copies and checksums `payload` in a single pass.
+pub fun WriteUdpPacketIpv4(
+	srcIp: Array[U8, 4],
+	dstIp: Array[U8, 4],
+	srcPort: U16,
+	dstPort: U16,
+	payload: Slice[U8],
+	dst: Slice[U8],
+	computeChecksum: Bool,
+) -> I64 ! PktError {
+	let pLen = payload.Len()
+	if pLen > 65535 - UDP_HEADER_LEN {
+		return .Err(NewPktError(.PayloadTooLarge, "net-pkt: UDP payload exceeds 65527 bytes"))
+	}
+	let totalLen = UDP_HEADER_LEN + pLen
+	if !HasBytes(dst.Len(), 0, totalLen) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for UDP datagram"))
+	}
+	let totalU16 = totalLen as U16
+	PutU16Be(dst, 0, srcPort)
+	PutU16Be(dst, 2, dstPort)
+	PutU16Be(dst, 4, totalU16)
+	if !computeChecksum {
+		PutU16Be(dst, 6, 0u16)
+		if pLen > 0 {
+			try CopyInto(dst, UDP_HEADER_LEN, payload)
+		}
+		return .Ok(totalLen)
+	}
+
+	var hi: U64 = 0u64
+	var lo: U64 = 0u64
+	var i: I64 = 0
+	var d: I64 = UDP_HEADER_LEN
+	for pLen - i >= 16 {
+		let v = simd.U8x16.LoadSlice(payload, i)
+		dst[d + 15] = v.lanes[15]
+		dst[d] = v.lanes[0]
+		dst[d + 1] = v.lanes[1]
+		dst[d + 2] = v.lanes[2]
+		dst[d + 3] = v.lanes[3]
+		dst[d + 4] = v.lanes[4]
+		dst[d + 5] = v.lanes[5]
+		dst[d + 6] = v.lanes[6]
+		dst[d + 7] = v.lanes[7]
+		dst[d + 8] = v.lanes[8]
+		dst[d + 9] = v.lanes[9]
+		dst[d + 10] = v.lanes[10]
+		dst[d + 11] = v.lanes[11]
+		dst[d + 12] = v.lanes[12]
+		dst[d + 13] = v.lanes[13]
+		dst[d + 14] = v.lanes[14]
+		hi += v.lanes[0] as U64 + v.lanes[2] as U64 + (v.lanes[4] as U64 + v.lanes[6] as U64) +
+			(v.lanes[8] as U64 + v.lanes[10] as U64 + (v.lanes[12] as U64 + v.lanes[14] as U64))
+		lo += v.lanes[1] as U64 + v.lanes[3] as U64 + (v.lanes[5] as U64 + v.lanes[7] as U64) +
+			(v.lanes[9] as U64 + v.lanes[11] as U64 + (v.lanes[13] as U64 + v.lanes[15] as U64))
+		i += 16
+		d += 16
+	}
+	for pLen - i >= 2 {
+		let b0 = payload[i]
+		let b1 = payload[i + 1]
+		dst[d] = b0
+		dst[d + 1] = b1
+		hi += b0 as U64
+		lo += b1 as U64
+		i += 2
+		d += 2
+	}
+	if i < pLen {
+		let b0 = payload[i]
+		dst[d] = b0
+		hi += b0 as U64
+	}
+	var sum = Ipv4PseudoHeaderSum(srcIp, dstIp, IP_PROTO_UDP, totalU16)
+	sum += srcPort as U64 + dstPort as U64 + totalU16 as U64
+	sum += (hi << 8u64) + lo
+	let raw = FinishChecksum(sum)
+	let csum = if raw == 0u16 { 0xFFFFu16 } else { raw }
+	PutU16Be(dst, 6, csum)
+	.Ok(totalLen)
+}
+
+/// Writes an IPv6 UDP datagram (header + payload) into `dst`, computing the mandatory IPv6 checksum.
+pub fun WriteUdpPacketIpv6(
+	srcIp: Array[U8, 16],
+	dstIp: Array[U8, 16],
+	srcPort: U16,
+	dstPort: U16,
+	payload: Slice[U8],
+	dst: Slice[U8],
+) -> I64 ! PktError {
+	let pLen = payload.Len()
+	if pLen > 65535 - UDP_HEADER_LEN {
+		return .Err(NewPktError(.PayloadTooLarge, "net-pkt: UDP payload exceeds 65527 bytes"))
+	}
+	let totalLen = UDP_HEADER_LEN + pLen
+	if !HasBytes(dst.Len(), 0, totalLen) {
+		return .Err(NewPktError(.BufferTooSmall, "net-pkt: destination buffer too small for IPv6 UDP datagram"))
+	}
+	PutU16Be(dst, 0, srcPort)
+	PutU16Be(dst, 2, dstPort)
+	PutU16Be(dst, 4, totalLen as U16)
+	PutU16Be(dst, 6, 0u16)
+	if pLen > 0 {
+		try CopyInto(dst, UDP_HEADER_LEN, payload)
+	}
+	let csum = Ipv6UdpChecksum(srcIp, dstIp, dst[0..totalLen])
+	PutU16Be(dst, 6, csum)
+	.Ok(totalLen)
+}
